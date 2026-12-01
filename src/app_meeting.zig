@@ -1,0 +1,206 @@
+//! The app's side of a meeting: the button that starts and stops one, the
+//! two streams it hears (meeting_audio_mac.zig), and the session that cuts
+//! them up, has them transcribed and writes the turns (meeting.zig). Free
+//! functions over `Live` (app.zig), as app_model.zig is.
+//!
+//! While a meeting is recorded, and only then, a timer drains both streams
+//! four times a second. The engine's answers come back through the same
+//! queue as dictation's and are told apart by their number (`wrote`).
+const std = @import("std");
+const log = @import("log.zig");
+const nanoui = @import("nanoui");
+const capture = @import("meeting_audio_mac.zig");
+const meeting = @import("meeting.zig");
+const engine_mod = @import("engine.zig");
+const mcp = @import("mcp.zig");
+const Live = @import("app.zig").Live;
+
+const tick_ms = 250;
+
+pub const Meetings = struct {
+    store: meeting.Store = undefined,
+    /// The meeting being recorded, or stopped and still being written.
+    session: ?meeting.Session = null,
+    mic: capture.Microphone = .{},
+    system: capture.SystemAudio = .{},
+    /// When the recording began, on the clock that only goes forward.
+    started_ms: i64 = 0,
+    /// A timer is set to drain the streams again.
+    ticking: bool = false,
+    heard: std.ArrayList(f32) = .empty,
+};
+
+/// At launch: where meetings are kept, and any the last run was ended in.
+pub fn init(l: *Live, data_dir: []const u8) !void {
+    const m = &l.meetings;
+    m.store = try meeting.Store.init(l.gpa, l.io, data_dir);
+    m.mic.gpa = l.gpa;
+    m.system.gpa = l.gpa;
+    m.store.recover();
+    l.state.meetings.store = &m.store;
+    l.state.meetings.levels = .{ &m.mic.level, &m.system.level };
+}
+
+/// Before the engine stops. A meeting still on is left as far as it got:
+/// the next launch marks it cut short.
+pub fn deinit(l: *Live) void {
+    const m = &l.meetings;
+    m.mic.deinit();
+    m.system.deinit();
+    if (m.session) |*s| {
+        if (!s.ended) s.end(seconds(l), elapsed(l));
+        s.deinit();
+    }
+    m.session = null;
+    m.heard.deinit(l.gpa);
+    m.store.deinit();
+}
+
+/// The page's button: starts a meeting, or stops the one being recorded.
+pub fn toggle(l: *Live) void {
+    if (l.meetings.session) |*s| {
+        if (!s.ended) stop(l);
+    } else start(l);
+    report(l, true);
+}
+
+/// An answer from the engine. True when it was a meeting's piece, which
+/// is then not a dictation's.
+pub fn wrote(l: *Live, r: engine_mod.Result) bool {
+    if (r.id & meeting.Session.id_bit == 0) return false;
+    if (l.meetings.session) |*s| {
+        s.replacements = l.settings.replacements;
+        _ = s.wrote(r);
+        settle(l);
+        report(l, true);
+    }
+    return true;
+}
+
+fn start(l: *Live) void {
+    const m = &l.meetings;
+    // A headless run (a snapshot, a script) never listens.
+    if (l.app.flags.hidden or !l.settings.meetings) return;
+    if (!l.state.hasModel()) {
+        l.state.page = .models;
+        return warn(l, "Choose a model first", "Meetings are written with the same model as dictation.");
+    }
+    var buf: [64]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+    const title = std.fmt.allocPrint(fixed.allocator(), "Meeting {s}", .{mcp.when(fixed.allocator(), seconds(l))}) catch "Meeting";
+    m.session = meeting.Session.begin(l.gpa, &m.store, &l.engine, seconds(l), title) catch
+        return warn(l, "Couldn't start the meeting", "Its folder could not be made.");
+
+    const mic = if (m.mic.start()) |_| true else |_| false;
+    var unsupported = false;
+    const system = if (m.system.start()) |_| true else |err| blk: {
+        unsupported = err == error.Unsupported;
+        break :blk false;
+    };
+    if (!mic and !system) {
+        const s = &m.session.?;
+        m.store.remove(s.manifest.id);
+        s.deinit();
+        m.session = null;
+        return warn(l, "Couldn't record", "Neither the microphone nor the Mac's sound could be opened.");
+    }
+    l.refreshPermissions();
+    log.line("meeting {s} started: microphone {}, the Mac's sound {} (taps on this macOS {})", .{ m.session.?.manifest.id, mic, system, !unsupported });
+    if (!system)
+        warn(l, "Only your side is recorded", if (unsupported) "Recording what the Mac plays needs macOS 14.2 or later." else "What the Mac plays could not be recorded. Allow nanowhisper under Screen & System Audio Recording in System Settings.")
+    else if (!mic or l.state.microphone == .denied)
+        warn(l, "Only the other side is recorded", "The microphone is not available to nanowhisper.");
+
+    m.started_ms = std.Io.Clock.awake.now(l.io).toMilliseconds();
+    l.state.meetings.elapsed_ms = 0;
+    l.state.meetings.show(m.session.?.manifest.id);
+    if (!m.ticking) nanoui.App.after(tick_ms, l, tickC);
+    m.ticking = true;
+}
+
+fn stop(l: *Live) void {
+    const m = &l.meetings;
+    const s = &(m.session orelse return);
+    const at = elapsed(l);
+    log.line("meeting {s} stopped after {d} ms: microphone heard {}, the Mac's sound heard {}", .{ s.manifest.id, at, m.mic.heard.load(.acquire), m.system.heard.load(.acquire) });
+    m.mic.stop();
+    m.system.stop();
+    // What the streams still held, then what each was in the middle of.
+    pump(l, at);
+    s.end(seconds(l), at);
+    settle(l);
+}
+
+/// Once the meeting is over and its last piece written, it is let go.
+fn settle(l: *Live) void {
+    const m = &l.meetings;
+    const s = &(m.session orelse return);
+    if (!s.finished()) return;
+    l.state.toaster.push(.{ .status = .success, .title = "Meeting saved", .message = if (s.turns == 0) "Nothing was said in it." else "Its transcript is on the Meetings page.", .duration = 3 });
+    s.deinit();
+    m.session = null;
+}
+
+fn tickC(ctx: ?*anyopaque) callconv(.c) void {
+    const l: *Live = @ptrCast(@alignCast(ctx.?));
+    const m = &l.meetings;
+    const recording = if (m.session) |*s| !s.ended else false;
+    if (!recording) {
+        m.ticking = false;
+        return;
+    }
+    const p = &l.state.meetings;
+    const at = elapsed(l);
+    pump(l, at);
+    // The page shows whole seconds, and whether each side has sounded yet.
+    const moved = at / 1000 != p.elapsed_ms / 1000 or p.mic_heard != m.mic.heard.load(.acquire) or p.system_heard != m.system.heard.load(.acquire);
+    p.elapsed_ms = at;
+    if (moved) report(l, false);
+    nanoui.App.after(tick_ms, l, tickC);
+}
+
+/// What each stream heard since the last time, to the session.
+fn pump(l: *Live, at: u64) void {
+    const m = &l.meetings;
+    const s = &(m.session orelse return);
+    m.heard.clearRetainingCapacity();
+    m.mic.drain(&m.heard) catch {};
+    // A stream that has stalled is not left reading as loud as it last was.
+    if (m.heard.items.len == 0) m.mic.level.store(0, .release);
+    s.feed(.you, m.heard.items, at);
+    m.heard.clearRetainingCapacity();
+    m.system.drain(&m.heard) catch {};
+    if (m.heard.items.len == 0) m.system.level.store(0, .release);
+    s.feed(.them, m.heard.items, at);
+}
+
+/// The page's copy of what is going on; `changed` when the folder did too.
+fn report(l: *Live, changed: bool) void {
+    const m = &l.meetings;
+    const p = &l.state.meetings;
+    p.recording = false;
+    p.finishing = false;
+    if (m.session) |*s| {
+        p.recording = !s.ended;
+        p.finishing = s.ended;
+        p.live = .of(s.manifest.id);
+    }
+    p.mic_on = m.mic.isRunning();
+    p.mic_heard = m.mic.heard.load(.acquire);
+    p.system_on = m.system.isRunning();
+    p.system_heard = m.system.heard.load(.acquire);
+    if (changed) p.revision += 1;
+    l.redraw();
+}
+
+fn warn(l: *Live, title: []const u8, message: []const u8) void {
+    l.state.toaster.push(.{ .status = .warning, .title = title, .message = message, .duration = 7 });
+}
+
+fn seconds(l: *Live) i64 {
+    return std.Io.Clock.real.now(l.io).toSeconds();
+}
+
+fn elapsed(l: *Live) u64 {
+    return @intCast(@max(0, std.Io.Clock.awake.now(l.io).toMilliseconds() - l.meetings.started_ms));
+}

@@ -1,0 +1,18 @@
+.{
+    .name = .nanowhisper,
+    .version = "0.1.0",
+    .fingerprint = 0x18da15c3abf863c0,
+    .minimum_zig_version = "0.17.0",
+    .dependencies = .{
+        .nanoui = .{
+            .url = "git+https://github.com/justrach/nanoui?ref=v0.14.13#29bd2f37b347a8cc9f81b0c38b52580d73eeb92c",
+            .hash = "nanoui-0.14.13-we0KMYBiZwDUWsln0omuafR20TJoXw46X5GZmFoxamJk",
+        },
+        // The speech engine: nanoattention's Parakeet kernels.
+        .nanoattention = .{
+            .url = "git+https://github.com/justrach/nanoattention?ref=v0.3.5#a6dc14a6dc511ed96e968005a7739fec6a7b6832",
+            .hash = "nanoattention-0.3.5-H38coEDpRgB0Mktz-DDqCblZS9rMMBlGXo6unG98tTdk",
+        },
+    },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md" },
+}

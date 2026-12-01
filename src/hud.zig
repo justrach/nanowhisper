@@ -1,0 +1,141 @@
+//! The indicator: a small dark pill at the top (or bottom) of the screen
+//! while a take is heard and written. While it listens, a row of bars
+//! swells with the voice: one loudness, eased (quick to rise, slow to
+//! fall), shaped into a wave that is tallest in the middle and never quite
+//! still. While the words are written the bars settle into a ripple that
+//! travels along them. Each bar eases to where it is going, so one state
+//! flows into the next. A word or two says what went wrong.
+//! It never takes the keys or a click: the app dictated into keeps both.
+const std = @import("std");
+const nanoui = @import("nanoui");
+const ui = nanoui.ui;
+const audio = @import("audio_mac.zig");
+
+pub const width = 220;
+pub const height = 64;
+
+pub const Show = enum { hidden, listening, writing, note };
+
+/// The pill's colors, the same in light and dark: it sits over anything.
+const plate = ui.Color.hex(0x111114).alpha(0.94);
+const rim = ui.Color.white.alpha(0.11);
+const pearl = ui.Color.hex(0xDBD4C4);
+const blue = ui.Color.hex(0xB3C7E6);
+const coral = ui.Color.hex(0xFF614F);
+
+const bar_count = 19;
+const bar_w: f32 = 3;
+const bar_gap: f32 = 2.5;
+const bar_tall: f32 = 20;
+
+pub const Hud = struct {
+    show: Show = .hidden,
+    /// What `note` says ("No speech", "Copied").
+    note: []const u8 = "",
+    /// A note about something that went wrong reads in coral.
+    bad: bool = false,
+    /// The meter's readings while listening; null draws a resting wave (tests).
+    recorder: ?*audio.Recorder = null,
+
+    // What is drawn, eased toward what is wanted, frame by frame.
+    /// The voice's loudness, 0 to 1.
+    level: f32 = 0,
+    bars: [bar_count]f32 = @splat(0),
+    /// 0 as the pill appears, 1 once it is there.
+    appear: f32 = 0,
+    /// Blue while writing, pearl while listening: 0 to 1.
+    cool: f32 = 0,
+    shown: Show = .hidden,
+
+    pub fn view(h: *Hud, c: *ui.Context) void {
+        const root = ui.div(c).column().sizeFull().center();
+        defer root.end();
+        if (h.show == .hidden) {
+            // Gone at once: the window is ordered out with it.
+            h.appear = 0;
+            h.level = 0;
+            h.bars = @splat(0);
+            h.shown = .hidden;
+            return;
+        }
+        if (h.shown == .hidden) h.cool = if (h.show == .writing) 1 else 0;
+        h.shown = h.show;
+        const dt = @min(c.dt, 0.05);
+        h.appear = ease(h.appear, 1, 14, dt);
+        h.cool = ease(h.cool, if (h.show == .writing) 1 else 0, 9, dt);
+
+        const pill = ui.div(c).row().h(34).px(16).gap(10).itemsCenter().roundedFull().bg(plate).border(rim)
+            .opacity(h.appear).scale(0.92 + 0.08 * h.appear);
+        defer pill.end();
+        const moving = switch (h.show) {
+            .hidden => false,
+            .listening => blk: {
+                dot(c, coral, 0.55 + 0.45 * @sin(@as(f32, @floatCast(c.time)) * 4.2));
+                h.wave(c, dt);
+                break :blk true;
+            },
+            .writing => blk: {
+                h.wave(c, dt);
+                ui.text(c, "Writing", .{ .size = 12.5, .weight = .medium, .color = blue });
+                break :blk true;
+            },
+            .note => blk: {
+                ui.text(c, h.note, .{ .size = 12.5, .weight = .medium, .color = if (h.bad) coral else pearl });
+                break :blk false;
+            },
+        };
+        // A take is on: the wave runs by itself. A note only eases in.
+        if (moving or h.appear < 0.995) c.animationFrame();
+    }
+
+    /// The bars: each eased toward its height in the wave of the moment.
+    fn wave(h: *Hud, c: *ui.Context, dt: f32) void {
+        const t: f32 = @floatCast(c.time);
+        if (h.show == .listening) {
+            var levels: [audio.meter_len]f32 = @splat(0);
+            if (h.recorder) |r| r.levels(&levels);
+            const heard = levels[audio.meter_len - 1];
+            // Up with the voice at once, down after it gently.
+            h.level = ease(h.level, heard, if (heard > h.level) 26 else 7, dt);
+        } else h.level = ease(h.level, 0, 10, dt);
+
+        const cv = ui.canvas(c, .{ .width = .{ .px = bar_count * (bar_w + bar_gap) - bar_gap }, .height = .{ .px = bar_tall } });
+        const color = ui.Color.mix(pearl, blue, h.cool);
+        for (&h.bars, 0..) |*bar, i| {
+            const x: f32 = @floatFromInt(i);
+            const middle = (x - (bar_count - 1) / 2.0) / ((bar_count - 1) / 2.0);
+            const target = if (h.show == .writing)
+                // A ripple travelling along the row.
+                0.28 + 0.26 * @sin(t * 5.2 - x * 0.62) + 0.08 * @sin(t * 2.1 + x * 0.9)
+            else blk: {
+                // Tallest in the middle; each bar breathing at its own pace
+                // so the wave is alive even on a held note.
+                const bell = 0.3 + 0.7 * @exp(-2.6 * middle * middle);
+                const breath = 0.72 + 0.28 * @sin(t * (7.0 + x * 0.41) + x * 1.7);
+                const idle = 0.06 + 0.035 * @sin(t * 2.4 + x * 0.8);
+                break :blk idle + h.level * bell * breath;
+            };
+            bar.* = ease(bar.*, std.math.clamp(target, 0, 1), 20, dt);
+            const bar_h = @max(bar_w, bar_tall * bar.*);
+            cv.rect(.{ .x = x * (bar_w + bar_gap), .y = (bar_tall - bar_h) / 2, .w = bar_w, .h = bar_h }, color.alpha(0.55 + 0.45 * bar.*), bar_w / 2);
+        }
+    }
+};
+
+/// `from` moved toward `to` at `rate` per second, however long the frame.
+pub fn ease(from: f32, to: f32, rate: f32, dt: f32) f32 {
+    return from + (to - from) * (1 - @exp(-rate * dt));
+}
+
+fn dot(c: *ui.Context, color: ui.Color, glow: f32) void {
+    const d = ui.div(c).size(7, 7).roundedFull().bg(color.alpha(glow));
+    d.end();
+}
+
+test "easing arrives, and a longer frame goes further" {
+    try std.testing.expectApproxEqAbs(@as(f32, 0), ease(0, 1, 10, 0), 1e-6);
+    try std.testing.expect(ease(0, 1, 10, 0.032) > ease(0, 1, 10, 0.016));
+    var v: f32 = 0;
+    for (0..120) |_| v = ease(v, 1, 14, 1.0 / 120.0);
+    try std.testing.expectApproxEqAbs(@as(f32, 1), v, 1e-4);
+}
