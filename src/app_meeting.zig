@@ -39,6 +39,7 @@ pub fn init(l: *Live, data_dir: []const u8) !void {
     m.store.recover();
     l.state.meetings.store = &m.store;
     l.state.meetings.levels = .{ &m.mic.level, &m.system.level };
+    l.state.meetings.system_available = capture.SystemAudio.supported();
 }
 
 /// Before the engine stops. A meeting still on is left as far as it got:

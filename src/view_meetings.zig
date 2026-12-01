@@ -1,13 +1,9 @@
-//! Meetings: calls recorded and written down, the newest first, and the
-//! one chosen beside the list as turns: who spoke (You is the microphone,
-//! Them is what the Mac played), when, and what was said. The button at
-//! the top starts a recording and stops it; a meeting being recorded grows
-//! as its turns are written.
-//!
-//! While one is recorded the page moves: a small wave beside each side
-//! swells with what that side hears (as the indicator's does), the red dot
-//! breathes, and a turn just written fades in. Only then; with both sides
-//! quiet the page is drawn a few times a second, not at every refresh.
+//! Meetings: calls recorded and written down. The page is one of four
+//! things. Ready: nothing is being recorded, and one button begins. A
+//! meeting being recorded, and a meeting kept, are the same card
+//! (view_meeting_card.zig): its turns down a rail, You the microphone and
+//! Them what the Mac played. And all of them: a card each, its length
+//! large beside who spoke when.
 //!
 //! The page reads the meetings folder (meeting_store.zig) and keeps what it
 //! read until told that something there changed (`Pane.revision`).
@@ -21,43 +17,10 @@ const store_mod = @import("meeting_store.zig");
 const Manifest = store_mod.Manifest;
 const Turn = store_mod.Turn;
 const Speaker = store_mod.Speaker;
-const ease = @import("hud.zig").ease;
-
-const row_height = 58;
-
-const wave_bars = 11;
-const wave_w: f32 = 2.5;
-const wave_gap: f32 = 2;
-const wave_tall: f32 = 16;
-
-/// A side's wave: its loudness eased (quick to rise, slow to fall) and
-/// shaped as the indicator's is, tallest in the middle, each bar breathing
-/// at its own pace. A quiet side is a row of dots, and still.
-const Wave = struct {
-    level: f32 = 0,
-    bars: [wave_bars]f32 = @splat(0),
-
-    /// Draws it; true while it moves and wants the next frame.
-    fn draw(w: *Wave, c: *ui.Context, heard: f32, color: ui.Color, dt: f32) bool {
-        const t: f32 = @floatCast(c.time);
-        w.level = ease(w.level, heard, if (heard > w.level) 26 else 7, dt);
-        const cv = ui.canvas(c, .{ .width = .{ .px = wave_bars * (wave_w + wave_gap) - wave_gap }, .height = .{ .px = wave_tall } });
-        var moving = w.level > 0.01;
-        for (&w.bars, 0..) |*bar, i| {
-            const x: f32 = @floatFromInt(i);
-            const middle = (x - (wave_bars - 1) / 2.0) / ((wave_bars - 1) / 2.0);
-            const bell = 0.42 + 0.58 * @exp(-2.2 * middle * middle);
-            const breath = 0.72 + 0.28 * @sin(t * (7.0 + x * 0.83) + x * 1.7);
-            // Talk sits around the middle of the scale: it is given the room.
-            const target = std.math.clamp(w.level * 1.35 * bell * breath, 0, 1);
-            bar.* = ease(bar.*, target, 20, dt);
-            if (@abs(bar.* - target) > 0.01) moving = true;
-            const bar_h = @max(wave_w, wave_tall * bar.*);
-            cv.rect(.{ .x = x * (wave_w + wave_gap), .y = (wave_tall - bar_h) / 2, .w = wave_w, .h = bar_h }, color.alpha(0.4 + 0.6 * bar.*), wave_w / 2);
-        }
-        return moving;
-    }
-};
+const palette = @import("palette.zig");
+const Roles = palette.Roles;
+const card = @import("view_meeting_card.zig");
+const Slice = card.Slice;
 
 /// A meeting's id, held without a string of its own.
 pub const Id = struct {
@@ -74,6 +37,19 @@ pub const Id = struct {
     pub fn text(i: *const Id) []const u8 {
         return i.buf[0..i.len];
     }
+};
+
+/// What the page shows when nothing is being recorded.
+pub const Screen = enum { ready, all, one };
+
+/// The slices a meeting is cut into on its card among the others.
+const slices_small = 52;
+
+/// A meeting among the others: how much was said, and by whom, when.
+const Summary = struct {
+    turns: usize = 0,
+    share: ?u8 = null,
+    slices: [slices_small]Slice = @splat(.{}),
 };
 
 pub const Pane = struct {
@@ -94,6 +70,8 @@ pub const Pane = struct {
     /// How loud each side is now, 0 to 1, as its stream says (You, then
     /// Them); null reads as quiet.
     levels: [2]?*const std.atomic.Value(f32) = .{ null, null },
+    /// This Mac can record what it plays (macOS 14.2 and later).
+    system_available: bool = true,
     /// Goes up when anything in the meetings folder changed.
     revision: u64 = 0,
 
@@ -102,11 +80,23 @@ pub const Pane = struct {
     list: []const Manifest = &.{},
     turns: []const Turn = &.{},
     loaded: ?u64 = null,
+    screen: Screen = .ready,
     open: Id = .{},
     confirm_delete: bool = false,
     /// Asked for while the frame still showed it: done as the next starts.
     delete: bool = false,
-    waves: [2]Wave = .{ .{}, .{} },
+    /// When the transcript was last copied, on the frame's clock.
+    copied_at: f64 = -10,
+    // Of the open meeting: who spoke when, its length, and its figures.
+    spoken: [card.slices_wide]Slice = @splat(.{}),
+    length_ms: u64 = 0,
+    words: usize = 0,
+    share: ?u8 = null,
+    /// Of every meeting, for the page of them all; read when that is shown.
+    summaries: []const Summary = &.{},
+    // The live mark: its wave, and whose voice it last was.
+    wave: card.Wave = .{},
+    voice: Speaker = .you,
     /// How many of each side's turns were there before the last reading:
     /// the ones after them are new, and `fresh` (0 to 1) of the way in.
     known: [2]usize = .{ 0, 0 },
@@ -124,17 +114,19 @@ pub const Pane = struct {
         p.delete = false;
         if (p.store) |s| s.remove(p.open.text());
         p.open = .{};
+        p.screen = .all;
         p.revision += 1;
     }
 
-    /// Opens a meeting beside the list.
+    /// Opens a meeting.
     pub fn show(p: *Pane, id: []const u8) void {
         p.open = .of(id);
+        p.screen = .one;
         p.loaded = null;
     }
 
     /// Reads the folder again if it changed: the list, and the open
-    /// meeting's turns. With none open, the newest is.
+    /// meeting's turns. The one being recorded is the one open.
     fn sync(p: *Pane, gpa: std.mem.Allocator) void {
         if (p.loaded == p.revision) return;
         // Turns written while their meeting is open come in gently.
@@ -152,10 +144,46 @@ pub const Pane = struct {
         const a = p.arena.?.allocator();
         p.list = &.{};
         p.turns = &.{};
+        p.summaries = &.{};
+        p.spoken = @splat(.{});
+        p.length_ms = 0;
+        p.words = 0;
+        p.share = null;
         const store = p.store orelse return;
         p.list = store.list(a) catch &.{};
-        if (p.manifest() == null) p.open = if (p.list.len > 0) .of(p.list[0].id) else .{};
-        if (p.open.len > 0) p.turns = store.turns(a, p.open.text()) catch &.{};
+        if (p.recording or p.finishing) {
+            p.open = p.live;
+            p.screen = .one;
+        }
+        const m = p.manifest() orelse {
+            // Nothing is open, or what was open is gone.
+            p.open = .{};
+            if (p.screen == .one) p.screen = .all;
+            if (p.list.len == 0) p.screen = .ready;
+            return;
+        };
+        if (p.screen != .one) return;
+        p.turns = store.turns(a, m.id) catch &.{};
+        p.length_ms = card.length(m, p.turns);
+        card.slice(p.turns, p.length_ms, &p.spoken);
+        p.words = card.words(p.turns);
+        p.share = card.share(p.turns);
+    }
+
+    /// Reads every meeting's turns for the page of them all, keeping only
+    /// what its card shows.
+    fn summarize(p: *Pane, gpa: std.mem.Allocator) void {
+        const store = p.store orelse return;
+        const out = p.arena.?.allocator().alloc(Summary, p.list.len) catch return;
+        var scratch: std.heap.ArenaAllocator = .init(gpa);
+        defer scratch.deinit();
+        for (p.list, out) |m, *o| {
+            _ = scratch.reset(.retain_capacity);
+            const turns = store.turns(scratch.allocator(), m.id) catch &.{};
+            o.* = .{ .turns = turns.len, .share = card.share(turns) };
+            card.slice(turns, card.length(m, turns), &o.slices);
+        }
+        p.summaries = out;
     }
 
     fn manifest(p: *const Pane) ?Manifest {
@@ -163,7 +191,7 @@ pub const Pane = struct {
         return null;
     }
 
-    fn isLive(p: *const Pane, id: []const u8) bool {
+    pub fn isLive(p: *const Pane, id: []const u8) bool {
         return (p.recording or p.finishing) and std.mem.eql(u8, id, p.live.text());
     }
 };
@@ -177,48 +205,14 @@ fn counts(turns: []const Turn) [2]usize {
 
 pub fn draw(s: *State, c: *ui.Context) void {
     const p = &s.meetings;
-    const body = ui.div(c).column().sizeFull().px(32).pt(44).pb(20).gap(14);
-    defer body.end();
-    {
-        const head = ui.div(c).row().wFull().itemsCenter().gap(10);
-        defer head.end();
-        ui.text(c, "Meetings", .{ .size = 22, .weight = .bold });
-        ui.spacer(c);
-        if (s.settings.meetings) {
-            if (p.recording) {
-                if (kit.button(c, "Stop", .{ .variant = .danger, .icon = "stop.fill" }).clicked) s.host.do(.meeting);
-            } else if (kit.button(c, "Start recording", .{ .variant = .primary, .icon = "record.circle", .disabled = p.finishing or !s.hasModel(), .loading = p.finishing }).clicked) s.host.do(.meeting);
-        }
-    }
     if (!s.settings.meetings) return off(s, c);
     p.sync(s.gpa);
-    if (!p.recording) p.waves = .{ .{}, .{} };
-    if (p.recording) status(p, c) else if (!s.hasModel())
-        _ = kit.alert(c, .{ .status = .info, .title = "No speech model yet", .description = "Meetings are written with the same model as dictation. Download it on the Models page." });
-
-    if (p.list.len == 0) {
-        const hole = ui.div(c).column().wFull().grow().center();
-        defer hole.end();
-        blank(c, "person.2", "No meetings yet", "Start recording as a call begins. Your side is heard from the microphone, the other from what the Mac plays; both are written here, on this Mac.");
-        return;
+    if (!p.recording) p.wave = .{};
+    switch (p.screen) {
+        .ready => ready(s, c),
+        .all => all(s, c),
+        .one => if (p.manifest()) |m| card.draw(s, c, m) else ready(s, c),
     }
-    const split = ui.div(c).row().wFull().grow().gap(14);
-    defer split.end();
-    {
-        const th = c.theme;
-        // Narrower in a small window: the transcript needs the room more.
-        const list = ui.div(c).column().w(if (c.size.w < 800) 176 else 232).hFull().rounded(10).bg(th.surface).border(th.border).clip();
-        defer list.end();
-        var rows = ui.list(c, .{ .count = p.list.len, .row_height = row_height });
-        while (rows.next()) |i| {
-            const m = p.list[i];
-            ui.key(c, m.id);
-            if (meetingRow(s, c, m)) p.show(m.id);
-        }
-        rows.end();
-    }
-    if (p.manifest()) |m| transcript(s, c, m);
-
     if (kit.dialog(c, "delete-meeting", &p.confirm_delete, .{ .title = "Delete this meeting?", .description = "Its transcript is deleted from this Mac. This can't be undone.", .ok = "Delete", .ok_variant = .danger })) |d| {
         if (d.end() == .ok) {
             p.delete = true;
@@ -227,176 +221,178 @@ pub fn draw(s: *State, c: *ui.Context) void {
     }
 }
 
+/// The button that begins a meeting. It waits for a model, and for the
+/// last meeting to be written to its end.
+fn start(s: *State, c: *ui.Context, size: kit.Size) void {
+    const p = &s.meetings;
+    if (kit.button(c, "Start recording", .{ .variant = .primary, .size = size, .pill = true, .icon = "record.circle", .full_width = true, .disabled = p.finishing or !s.hasModel(), .loading = p.finishing }).clicked) s.host.do(.meeting);
+}
+
+/// A little room between two things in a column.
+fn air(c: *ui.Context, h: f32) void {
+    const gap = ui.div(c).h(h);
+    gap.end();
+}
+
 /// Meetings are off until Settings says otherwise: what they are, and the switch.
 fn off(s: *State, c: *ui.Context) void {
-    const hole = ui.div(c).column().wFull().grow().center();
+    const th = c.theme;
+    const hole = ui.div(c).column().sizeFull().center().gap(4).px(24);
     defer hole.end();
-    blank(c, "person.2", "Meetings are off", "Turned on, a call can be recorded from here: your side from the microphone, the other side from what the Mac plays. Both are written on this Mac and kept only here.");
-    if (kit.button(c, "Turn on", .{ .variant = .primary }).clicked) {
+    ui.icon(c, "person.2", .{ .size = 28, .color = th.muted });
+    air(c, 8);
+    ui.text(c, "Meetings are off", .{ .size = 22, .weight = .semibold });
+    air(c, 2);
+    ui.text(c, "Turned on, a call can be recorded from here: your side from", .{ .size = 13, .color = th.muted });
+    ui.text(c, "the microphone, the other side from what the Mac plays.", .{ .size = 13, .color = th.muted });
+    ui.text(c, "Both are written on this Mac and kept only here.", .{ .size = 13, .color = th.muted });
+    air(c, 14);
+    if (kit.button(c, "Turn on", .{ .variant = .primary, .pill = true }).clicked) {
         s.settings.setFlag("meetings", true);
         s.host.do(.settings_changed);
     }
 }
 
-/// Nothing to show, and why: as kit.empty, with words that wrap.
-fn blank(c: *ui.Context, icon: []const u8, title: []const u8, words: []const u8) void {
+/// Nothing is being recorded: what a meeting is, the last one, and the
+/// button, beside whether each side can be heard.
+fn ready(s: *State, c: *ui.Context) void {
     const th = c.theme;
-    const box = ui.div(c).column().maxW(400).px(20).pb(16).gap(6).itemsCenter();
-    defer box.end();
-    ui.icon(c, icon, .{ .size = 28, .color = th.muted });
-    ui.text(c, title, .{ .size = 14, .weight = .semibold });
-    ui.text(c, words, .{ .size = 12.5, .color = th.muted, .wrap = true, .leading = 1.3 });
-}
-
-/// The recording under way: how long, and whether each side is being heard.
-fn status(p: *Pane, c: *ui.Context) void {
-    const th = c.theme;
-    const box = view.card(c);
-    defer box.end();
-    const line = ui.div(c).row().wFull().px(16).py(12).gap(8).itemsCenter();
-    defer line.end();
-    {
-        // The dot breathes, and a ring leaves it every couple of seconds.
-        const t: f32 = @floatCast(c.time);
-        const cv = ui.canvas(c, .{ .width = .{ .px = 18 }, .height = .{ .px = 18 } });
-        const out = @mod(t / 1.8, 1);
-        if (!c.reduced_motion) cv.circle(.{ .x = 9, .y = 9 }, 5 + 4 * out, th.danger.alpha(0.3 * (1 - out)));
-        cv.circle(.{ .x = 9, .y = 9 }, 5, th.danger.alpha(if (c.reduced_motion) 1 else 0.8 + 0.2 * @sin(t * 3.5)));
-    }
-    var buf: [16]u8 = undefined;
-    ui.text(c, c.print("Recording · {s}", .{store_mod.clock(&buf, p.elapsed_ms)}), .{ .size = 13, .weight = .semibold, .tabular = true });
-    ui.spacer(c);
-    const dt = @min(c.dt, 0.05);
-    var moving = false;
-    {
-        const sides = ui.div(c).column().gap(4);
-        defer sides.end();
-        if (side(p, c, .you, p.mic_on, if (!p.mic_on) "no microphone" else if (p.mic_heard) "microphone" else "microphone, silent so far", dt)) moving = true;
-        if (side(p, c, .them, p.system_on, if (!p.system_on) "the Mac's sound is not recorded" else if (p.system_heard) "the Mac's sound" else "the Mac's sound, silent so far", dt)) moving = true;
-    }
-    // A voice wants every frame; the dot alone, a few a second (and those
-    // are what notice a voice beginning).
-    if (moving) c.animationFrame() else c.frameIn(1.0 / 15.0);
-}
-
-/// A side of the call: its wave, and what it is heard from. True while
-/// the wave moves.
-fn side(p: *Pane, c: *ui.Context, who: Speaker, on: bool, what: []const u8, dt: f32) bool {
-    const th = c.theme;
-    const i = @backingInt(who);
-    ui.key(c, who.label());
-    const box = ui.div(c).row().gap(8).itemsCenter();
-    defer box.end();
-    const heard: f32 = if (!on) 0 else if (p.levels[i]) |level| level.load(.acquire) else 0;
-    const moving = p.waves[i].draw(c, heard, if (!on) th.muted else if (who == .you) th.accent else th.text, dt);
-    ui.text(c, c.print("{s}: {s}", .{ who.label(), what }), .{ .size = 12, .color = th.muted });
-    return moving;
-}
-
-fn meetingRow(s: *State, c: *ui.Context, m: Manifest) bool {
-    const th = c.theme;
+    const k = palette.roles(th.dark);
     const p = &s.meetings;
-    const on = std.mem.eql(u8, m.id, p.open.text());
-    var line = ui.div(c).column().wFull().h(row_height).px(14).gap(3).justifyCenter();
-    line = if (on) line.bg(th.accent.alpha(0.12)) else line.hover(th.surface_hover);
+    const tight = c.size.w < 800;
+    const body = ui.div(c).column().sizeFull().px(24).pt(36).pb(22).itemsCenter();
+    defer body.end();
+    {
+        const mid = ui.div(c).column().w(400).grow().center();
+        defer mid.end();
+        {
+            // A voice, at rest.
+            const heights = [_]f32{ 8, 18, 34, 22, 12, 6 };
+            const cv = ui.canvas(c, .{ .width = .{ .px = 6 * 9 - 4 }, .height = .{ .px = 34 } });
+            for (heights, 0..) |h, i| cv.rect(.{ .x = @as(f32, @floatFromInt(i)) * 9, .y = (34 - h) / 2, .w = 5, .h = h }, if (i == 2 or i == 3) th.text else k.border, 2.5);
+        }
+        air(c, 20);
+        ui.text(c, "Ready when your call is", .{ .size = 22, .weight = .semibold });
+        air(c, 8);
+        if (s.hasModel()) {
+            ui.text(c, "Your side is heard from the microphone, the other side", .{ .size = 13, .color = th.muted });
+            ui.text(c, "from what the Mac plays. Both are written here, on this Mac.", .{ .size = 13, .color = th.muted });
+        } else {
+            ui.text(c, "Meetings are written with the same model as dictation.", .{ .size = 13, .color = th.muted });
+            ui.text(c, "Download it on the Models page first.", .{ .size = 13, .color = th.muted });
+        }
+        if (p.list.len > 0) {
+            air(c, 24);
+            const m = p.list[0];
+            if (last(s, c, k, m)) p.show(m.id);
+            if (p.list.len > 1) {
+                air(c, 6);
+                if (kit.button(c, c.print("All {d} meetings", .{p.list.len}), .{ .variant = .text, .size = .sm }).clicked) p.screen = .all;
+            }
+        }
+    }
+    const dock = ui.div(c).row().p(6).gap(6).itemsCenter().rounded(23).bg(k.tray).border(k.hairline);
+    defer dock.end();
+    if (!tight) {
+        const able = ui.div(c).row().pl(12).pr(10).gap(14).itemsCenter();
+        defer able.end();
+        hears(c, k, "Microphone", s.microphone != .denied);
+        hears(c, k, "The Mac's sound", p.system_available);
+    }
+    const hold = ui.div(c).row().w(176);
+    defer hold.end();
+    start(s, c, .md);
+}
+
+/// A side of the call, and whether it can be heard at all.
+fn hears(c: *ui.Context, k: Roles, name: []const u8, can: bool) void {
+    ui.key(c, name);
+    const box = ui.div(c).row().gap(7).itemsCenter();
+    defer box.end();
+    const cv = ui.canvas(c, .{ .width = .{ .px = 7 }, .height = .{ .px = 7 } });
+    cv.circle(.{ .x = 3.5, .y = 3.5 }, 3.5, if (can) k.success else k.border);
+    ui.text(c, name, .{ .size = 12, .color = c.theme.muted });
+}
+
+/// The last meeting, as one line to open it by.
+fn last(s: *State, c: *ui.Context, k: Roles, m: Manifest) bool {
+    const th = c.theme;
+    const line = ui.div(c).row().wFull().px(14).py(12).gap(12).itemsCenter().rounded(16).bg(k.raised).border(k.hairline)
+        .shadow(.{ .color = th.shadow.alpha(0.07), .blur = 24, .y = 8 }).hover(th.surface_hover).control();
     defer line.end();
-    ui.text(c, m.title, .{ .size = 13, .truncate = .ellipsis });
-    ui.text(c, about(s, c, m), .{ .size = 11.5, .color = if (p.isLive(m.id) and p.recording) th.danger else th.muted });
+    {
+        const mark = ui.div(c).row().size(34, 34).rounded(10).bg(k.tray).center();
+        defer mark.end();
+        ui.icon(c, "waveform", .{ .size = 15, .color = th.text });
+    }
+    {
+        const names = ui.div(c).column().grow().gap(1);
+        defer names.end();
+        ui.text(c, m.title, .{ .size = 13, .weight = .medium, .truncate = .ellipsis });
+        var buf: [16]u8 = undefined;
+        ui.text(c, c.print("Your last meeting · {s} · {s}", .{ view.ago(c, s.now, m.started), store_mod.clock(&buf, m.duration_ms) }), .{ .size = 12, .color = th.muted, .truncate = .ellipsis });
+    }
+    ui.icon(c, "chevron.right", .{ .size = 12, .weight = .semibold, .color = th.muted });
     return line.clicked();
 }
 
-/// "Recording", "Writing…", or when it was and how long it ran.
-fn about(s: *State, c: *ui.Context, m: Manifest) []const u8 {
-    const p = &s.meetings;
-    if (p.isLive(m.id)) return if (p.recording) "Recording" else "Writing the last of it…";
-    var buf: [16]u8 = undefined;
-    const length = store_mod.clock(&buf, m.duration_ms);
-    return switch (m.state) {
-        .done => c.print("{s} · {s}", .{ view.ago(c, s.now, m.started), length }),
-        // Marked so by a launch after the app ended mid-meeting.
-        .recording, .finishing, .interrupted => c.print("{s} · {s} · cut short", .{ view.ago(c, s.now, m.started), length }),
-    };
-}
-
-fn transcript(s: *State, c: *ui.Context, m: Manifest) void {
+/// Every meeting, the newest first: a card each.
+fn all(s: *State, c: *ui.Context) void {
     const th = c.theme;
+    const k = palette.roles(th.dark);
     const p = &s.meetings;
-    const pane = ui.div(c).column().grow().hFull().rounded(10).bg(th.surface).border(th.border).clip();
-    defer pane.end();
+    if (p.summaries.len != p.list.len) p.summarize(s.gpa);
+    const tight = c.size.w < 800;
+    const body = ui.div(c).column().sizeFull().px(24).pt(36).pb(16).gap(12);
+    defer body.end();
     {
-        // The title beside its buttons; under them, a line to itself, the rest.
-        const head = ui.div(c).column().wFull().px(16).pt(10).pb(12).gap(2);
+        const head = ui.div(c).row().wFull().itemsCenter();
         defer head.end();
-        {
-            const top = ui.div(c).row().wFull().gap(4).itemsCenter();
-            defer top.end();
-            {
-                const name = ui.div(c).row().grow();
-                defer name.end();
-                ui.text(c, m.title, .{ .size = 14, .weight = .semibold, .truncate = .ellipsis });
-            }
-            if (kit.button(c, "Copy", .{ .variant = .ghost, .size = .sm, .icon = "doc.on.doc", .disabled = p.turns.len == 0 }).clicked) copy(s);
-            if (kit.button(c, "Delete…", .{ .variant = .ghost, .size = .sm, .icon = "trash", .disabled = p.isLive(m.id) }).clicked) p.confirm_delete = true;
-        }
-        ui.text(c, c.print("{s} · {d} {s}", .{ about(s, c, m), p.turns.len, if (p.turns.len == 1) "turn" else "turns" }), .{ .size = 11.5, .color = th.muted, .truncate = .ellipsis });
+        ui.text(c, "Meetings", .{ .size = 16, .weight = .semibold });
+        ui.spacer(c);
+        const hold = ui.div(c).row().w(176);
+        defer hold.end();
+        start(s, c, .md);
     }
-    ui.divider(c);
-    if (p.turns.len == 0) {
-        const hole = ui.div(c).column().wFull().grow().center();
-        defer hole.end();
-        if (p.isLive(m.id))
-            blank(c, "waveform", "Listening", "Each turn is written a moment after it is spoken.")
-        else
-            blank(c, "text.bubble", "Nothing was said", "No words were heard in this meeting.");
-        return;
-    }
-    const said = ui.div(c).column().wFull().grow().scrollY().px(16).py(12).gap(12);
-    defer said.end();
-    if (p.arrived) {
-        // Read at its end, it goes on being read there.
-        p.arrived = false;
-        if (ui.scrollAtEnd(c, said.id())) ui.scrollToEnd(c, said.id());
-    }
-    if (p.fresh < 1) {
-        p.fresh = if (c.reduced_motion) 1 else @min(1, p.fresh + @min(c.dt, 0.05) / 0.35);
-        c.animationFrame();
-    }
-    // Eased out: quick at first, settling.
-    const shown = 1 - (1 - p.fresh) * (1 - p.fresh) * (1 - p.fresh);
-    var seen: [2]usize = .{ 0, 0 };
-    for (p.turns, 0..) |t, i| {
-        ui.keyInt(c, i);
-        const who = @backingInt(t.speaker);
-        turn(c, t, if (seen[who] >= p.known[who]) shown else 1);
-        seen[who] += 1;
-    }
-}
-
-/// When, who, and what: the time at the left, the words under their
-/// speaker. `shown` under 1 is a turn on its way in.
-fn turn(c: *ui.Context, t: Turn, shown: f32) void {
-    const th = c.theme;
-    var line = ui.div(c).row().wFull().gap(10).itemsStart();
-    if (shown < 1) line = line.opacity(shown).offset(0, 8 * (1 - shown));
-    defer line.end();
-    var buf: [16]u8 = undefined;
     {
-        const at = ui.div(c).row().w(44).pt(1);
-        defer at.end();
-        ui.text(c, c.print("{s}", .{store_mod.clock(&buf, t.start_ms)}), .{ .size = 11.5, .color = th.muted, .tabular = true });
+        const cards = ui.div(c).column().wFull().grow().scrollY().gap(10);
+        defer cards.end();
+        for (p.list, 0..) |m, i| {
+            ui.key(c, m.id);
+            if (widget(s, c, k, m, if (i < p.summaries.len) p.summaries[i] else .{}, tight)) p.show(m.id);
+        }
     }
-    const words = ui.div(c).column().grow().gap(2);
-    defer words.end();
-    ui.text(c, t.speaker.label(), .{ .size = 11.5, .weight = .semibold, .color = if (t.speaker == .you) th.accent else th.muted });
-    ui.text(c, t.text, .{ .size = 13, .wrap = true, .leading = 1.35 });
+    ui.text(c, "Above the line: you. Below it: them.", .{ .size = 11, .color = th.muted });
 }
 
-/// The open meeting as lines of text, on the clipboard.
-fn copy(s: *State) void {
-    const p = &s.meetings;
-    var out: std.Io.Writer.Allocating = .init(s.gpa);
-    defer out.deinit();
-    for (p.turns) |t| store_mod.writeTurn(&out.writer, t) catch return;
-    s.host.do(.{ .copy = out.written() });
-    s.toaster.push(.{ .status = .success, .title = "Copied", .duration = 1.6 });
+/// A meeting among the others: its length large, and who spoke when.
+fn widget(s: *State, c: *ui.Context, k: Roles, m: Manifest, sum: Summary, tight: bool) bool {
+    const th = c.theme;
+    const line = ui.div(c).row().wFull().h(116).px(20).gap(16).itemsCenter().rounded(18).bg(k.card).border(k.border).hover(th.surface_hover).control();
+    defer line.end();
+    {
+        const names = ui.div(c).column().grow().gap(5);
+        defer names.end();
+        ui.text(c, m.title, .{ .size = 13, .weight = .medium, .truncate = .ellipsis });
+        {
+            // Minutes, or seconds for one that short.
+            const figure = ui.div(c).row().gap(6).itemsCenter();
+            defer figure.end();
+            const minutes = (m.duration_ms + 30_000) / 60_000;
+            ui.text(c, c.print("{d}", .{if (minutes > 0) minutes else m.duration_ms / 1000}), .{ .size = 34, .weight = .medium, .tabular = true, .tracking = -0.5 });
+            ui.text(c, if (minutes > 0) "min" else "sec", .{ .size = 13, .color = th.muted });
+            const chip = ui.div(c).row().h(20).px(8).itemsCenter().rounded(10).bg(th.text.alpha(0.07));
+            defer chip.end();
+            ui.text(c, c.print("{d} {s}", .{ sum.turns, if (sum.turns == 1) "turn" else "turns" }), .{ .size = 11, .weight = .medium });
+        }
+        const when = view.ago(c, s.now, m.started);
+        ui.text(c, if (m.state != .done)
+            c.print("{s} · cut short", .{when})
+        else if (sum.share) |pc|
+            c.print("{s} · you spoke {d}% of it", .{ when, pc })
+        else
+            c.print("{s} · nothing was said", .{when}), .{ .size = 12, .color = th.muted, .truncate = .ellipsis });
+    }
+    card.chart(c, k, &sum.slices, if (tight) 3 else 5, 72);
+    return line.clicked();
 }

@@ -17,6 +17,7 @@ const history_page = @import("view_history.zig");
 const models_page = @import("view_models.zig");
 const settings_page = @import("view_settings.zig");
 const meetings_page = @import("view_meetings.zig");
+const palette = @import("palette.zig");
 
 pub const Page = enum {
     home,
@@ -148,7 +149,9 @@ pub const State = struct {
     }
 
     pub fn view(s: *State, c: *ui.Context) void {
-        const t = kit.tokens(c);
+        // The palette before anything reads the theme.
+        palette.apply(c);
+        const k = palette.roles(c.theme.dark);
         if (s.pending) |p| {
             s.pending = null;
             s.selected = null;
@@ -159,10 +162,13 @@ pub const State = struct {
         }
         s.meetings.settle();
         {
-            const root = ui.div(c).row().sizeFull().bg(t.background);
+            const root = ui.div(c).row().sizeFull().bg(k.shell);
             defer root.end();
             s.sidebar(c);
-            const content = ui.div(c).column().grow().hFull();
+            // The page: a rounded panel of paper set into the shell.
+            const frame = ui.div(c).column().grow().hFull().pt(8).pr(8).pb(8);
+            defer frame.end();
+            const content = ui.div(c).column().sizeFull().rounded(12).bg(k.paper).border(k.border).clip();
             defer content.end();
             switch (s.page) {
                 .home => home.draw(s, c),
@@ -179,7 +185,7 @@ pub const State = struct {
     fn sidebar(s: *State, c: *ui.Context) void {
         const th = c.theme;
         c.title_bar_height = 40;
-        const bar = ui.div(c).column().w(188).hFull().pb(12).bg(th.surface.alpha(0.6));
+        const bar = ui.div(c).column().w(188).hFull().pb(12);
         defer bar.end();
         {
             // The name shares the title bar with the traffic lights, at their right.
@@ -206,11 +212,11 @@ fn navRow(c: *ui.Context, icon: []const u8, label: []const u8, selected: bool) b
     const th = c.theme;
     ui.key(c, label);
     var item = ui.div(c).row().wFull().px(10).py(6).gap(8).itemsCenter().rounded(7);
-    item = if (selected) item.bg(th.accent) else item.hover(th.surface_hover);
+    // The page chosen is a wash of ink, not a filled row.
+    item = if (selected) item.bg(th.text.alpha(0.08)) else item.hover(th.text.alpha(0.05));
     defer item.end();
-    const fg = if (selected) th.accent_text else th.text;
-    ui.icon(c, icon, .{ .size = 14, .frame = 18, .color = fg });
-    ui.text(c, label, .{ .size = 13, .weight = .medium, .color = fg });
+    ui.icon(c, icon, .{ .size = 14, .frame = 18, .color = th.text });
+    ui.text(c, label, .{ .size = 13, .weight = if (selected) .medium else .regular, .color = th.text });
     return item.clicked();
 }
 

@@ -224,7 +224,7 @@ test "every page draws at the window's smallest size, and settles" {
     try testing.expect(f.t.hasText("Recommended"));
 }
 
-test "meetings: off until switched on, then a button that asks the app to record" {
+test "meetings: off until switched on, then ready, with a button that asks the app to record" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -237,16 +237,18 @@ test "meetings: off until switched on, then a button that asks the app to record
     f.t.settle(1);
     try testing.expect(f.settings.meetings);
     try testing.expectEqual(@as(?std.meta.Tag(view.Action), .settings_changed), f.probe.last());
-    try testing.expect(f.t.hasText("No meetings yet"));
-    // Without a model there is nothing to write a meeting with.
-    try testing.expect(f.t.hasText("No speech model yet"));
+    try testing.expect(f.t.hasText("Ready when your call is"));
+    // Without a model there is nothing to write a meeting with: the button waits.
+    try testing.expect(f.t.hasText("Download it on the Models page first."));
     try f.t.clickText("Start recording");
     try testing.expectEqual(@as(?std.meta.Tag(view.Action), .settings_changed), f.probe.last());
 
     try f.installModel();
     f.t.frame();
     f.t.settle(1);
-    try testing.expect(!f.t.hasText("No speech model yet"));
+    try testing.expect(!f.t.hasText("Download it on the Models page first."));
+    // Beside the button, the two sides it will hear.
+    try testing.expect(f.t.hasText("Microphone") and f.t.hasText("The Mac's sound"));
     try f.t.clickText("Start recording");
     try testing.expectEqual(@as(?std.meta.Tag(view.Action), .meeting), f.probe.last());
 
@@ -261,7 +263,7 @@ test "meetings: off until switched on, then a button that asks the app to record
     try testing.expect(!f.t.ctx.animating);
 }
 
-test "meetings: the list, a transcript as turns, copy and delete" {
+test "meetings: the last one from ready, all of them as cards, one as its turns, copy and delete" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -282,23 +284,46 @@ test "meetings: the list, a transcript as turns, copy and delete" {
     new.duration_ms = 247_000;
     try f.meetings.save(new);
 
+    // Ready: the newest is offered, and the way to the rest.
     try f.t.clickText("Meetings");
     f.t.settle(1);
-    try testing.expect(f.t.hasText("Planning"));
-    // The newest is open: when it was, how long, and its turns in order.
-    try testing.expect(f.t.hasText("just now · 4:07"));
-    try testing.expect(f.t.hasText("just now · 4:07 · 2 turns"));
+    try testing.expect(f.t.hasText("Ready when your call is"));
+    try testing.expect(f.t.hasText("Your last meeting · just now · 4:07"));
+    try f.t.clickText("All 2 meetings");
+    f.t.settle(1);
+    // A card each: its turns, and how much of the talking was yours.
+    try testing.expect(f.t.hasText("Standup") and f.t.hasText("Planning"));
+    try testing.expect(f.t.hasText("2 turns") and f.t.hasText("1 turn"));
+    try testing.expect(f.t.hasText("just now · you spoke 40% of it"));
+    try testing.expect(f.t.hasText("10 min ago · you spoke 100% of it"));
+    try testing.expect(f.t.findText("Standup").?.y < f.t.findText("Planning").?.y);
+
+    // One of them: kept, its turns in order, its figures under them.
+    try f.t.clickText("Standup");
+    f.t.settle(1);
+    try testing.expect(f.t.hasText("Saved"));
+    try testing.expect(f.t.hasText("Who spoke when"));
     try testing.expect(f.t.hasText("Them") and f.t.hasText("You"));
-    try testing.expect(f.t.hasText("0:00") and f.t.hasText("0:04"));
+    try testing.expect(f.t.hasText("0:00") and f.t.hasText("0:04") and f.t.hasText("4:07"));
+    try testing.expect(f.t.hasText("40%"));
     try testing.expect(f.t.findText("Anything in the way?").?.y < f.t.findText("Nothing blocking.").?.y);
-    try f.t.clickText("Copy");
+    try f.t.clickText("Copy transcript");
     f.t.settle(1);
     try testing.expectEqualStrings("[0:00] Them: Anything in the way?\n[0:04] You: Nothing blocking.\n", f.probe.copied[0..f.probe.copied_len]);
+    // The button says so itself, for a moment.
+    try testing.expect(f.t.hasText("Copied") and !f.t.hasText("Copy transcript"));
+    f.t.advance(2);
+    try testing.expect(f.t.hasText("Copy transcript"));
 
+    // The tile beside its name leads back to them all.
+    const name = f.t.findText("Standup").?;
+    f.t.click(name.x - 31, name.y + 12);
+    f.t.settle(1);
+    try testing.expect(f.t.hasText("Above the line: you. Below it: them."));
     try f.t.clickText("Planning");
     f.t.settle(1);
     try testing.expect(f.t.hasText("Budget first."));
-    try testing.expect(f.t.hasText("10 min ago · 1:01 · 1 turn"));
+    try testing.expect(f.t.hasText("100%"));
     try testing.expect(!f.t.hasText("Nothing blocking."));
 
     try f.t.clickText("Delete…");
@@ -307,12 +332,12 @@ test "meetings: the list, a transcript as turns, copy and delete" {
     try f.t.clickText("Delete");
     f.t.settle(1);
     try testing.expectEqual(@as(usize, 1), (try f.meetings.list(a)).len);
+    // Back among what is left.
     try testing.expect(!f.t.hasText("Planning"));
-    // What is left is open again.
-    try testing.expect(f.t.hasText("Nothing blocking."));
+    try testing.expect(f.t.hasText("Standup") and f.t.hasText("2 turns"));
 }
 
-test "meetings: one being recorded shows its time, its two sides, and its turns as they come" {
+test "meetings: one being recorded is a card with its time, a live mark, and its turns as they come" {
     var f: Fixture = undefined;
     try f.init();
     defer f.deinit();
@@ -328,29 +353,36 @@ test "meetings: one being recorded shows its time, its two sides, and its turns 
     p.mic_on = true;
     p.mic_heard = true;
     p.system_on = true;
+    p.revision += 1;
     try f.t.clickText("Meetings");
     f.t.settle(1);
-    try testing.expect(f.t.hasText("Recording · 4:07"));
-    try testing.expect(f.t.hasText("You: microphone"));
-    try testing.expect(f.t.hasText("Them: the Mac's sound, silent so far"));
+    try testing.expect(f.t.hasText("Call") and f.t.hasText("Recording"));
+    try testing.expect(f.t.hasText("4:07"));
+    try testing.expect(f.t.hasText("Your microphone and the Mac's sound (nothing played yet)"));
     try testing.expect(f.t.hasText("Listening"));
     try testing.expect(!f.t.hasText("Start recording"));
-    // Both sides quiet: only the dot breathes, at a few frames a second.
+    // Nobody speaking: only the marks breathe, at a few frames a second.
     try testing.expect(!f.t.ctx.animating);
     try testing.expect(f.t.ctx.frame_in.? > 0.03);
 
-    // A voice: that side's wave rises, frame by frame; the other's stays down.
+    // A voice: the live mark is yours, and its wave rises frame by frame.
     var voice: std.atomic.Value(f32) = .init(0.9);
     p.levels[0] = &voice;
     f.t.advance(0.3);
     try testing.expect(f.t.ctx.animating);
-    try testing.expect(p.waves[0].level > 0.8 and p.waves[0].bars[5] > 0.3);
-    try testing.expectEqual(@as(f32, 0), p.waves[1].level);
-    // It stops: the wave falls back to its dots, and frames are few again.
+    try testing.expect(p.wave.level > 0.8 and p.wave.bars[6] > 0.3);
+    try testing.expect(p.voice == .you and !f.t.hasText("Listening"));
+    // The other side, louder: the mark is theirs.
+    var other: std.atomic.Value(f32) = .init(1);
+    p.levels[1] = &other;
+    f.t.frame();
+    try testing.expect(p.voice == .them);
+    // Both stop: the wave falls back to its dots, and frames are few again.
     voice.store(0, .release);
+    other.store(0, .release);
     f.t.settle(3);
     try testing.expect(!f.t.ctx.animating);
-    try testing.expect(p.waves[0].bars[5] < 0.02);
+    try testing.expect(p.wave.bars[6] < 0.02 and f.t.hasText("Listening"));
 
     // A turn is written: the app says the folder changed, and it fades in.
     try f.meetings.append(m.id, .{ .start_ms = 244_000, .end_ms = 246_000, .speaker = .them, .text = "Can you hear me?" });
@@ -362,7 +394,8 @@ test "meetings: one being recorded shows its time, its two sides, and its turns 
     try testing.expectEqual(@as(f32, 1), p.fresh);
     try testing.expect(f.t.hasText("Can you hear me?"));
     try testing.expect(f.t.hasText("4:04"));
-    try testing.expect(f.t.hasText("Them: the Mac's sound"));
+    try testing.expect(f.t.hasText("Your microphone and the Mac's sound"));
+    try testing.expectEqual(@as(usize, 4), p.words);
     // The next, from the other side and earlier: it alone is new.
     try f.meetings.append(m.id, .{ .start_ms = 240_000, .end_ms = 243_000, .speaker = .you, .text = "Hello?" });
     p.revision += 1;
@@ -380,14 +413,27 @@ test "meetings: one being recorded shows its time, its two sides, and its turns 
 
     try f.t.clickText("Stop");
     try testing.expectEqual(@as(?std.meta.Tag(view.Action), .meeting), f.probe.last());
-    // Stopped, and the last of it being written: no second meeting yet.
+    // Stopped, and the last of it being written: the same card, waiting.
     p.recording = false;
     p.finishing = true;
     f.t.frame();
     f.t.settle(1);
-    try testing.expect(f.t.hasText("Writing the last of it…"));
+    try testing.expect(f.t.hasText("Writing…"));
+    try testing.expect(f.t.hasText("Stopped: the last of it is being written"));
     // Nothing draws on while it finishes: frames come from the app.
     try testing.expect(f.t.ctx.frame_in == null);
+
+    // Written to its end: it is kept, and stays open.
+    p.finishing = false;
+    var kept = m;
+    kept.state = .done;
+    kept.duration_ms = 250_000;
+    try f.meetings.save(kept);
+    p.revision += 1;
+    f.t.frame();
+    f.t.settle(1);
+    try testing.expect(f.t.hasText("Saved") and f.t.hasText("Copy transcript"));
+    try testing.expect(f.t.hasText("Who spoke when"));
 }
 
 test "the indicator: a wave while a take is on, still once it only says something" {
