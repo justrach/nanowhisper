@@ -65,3 +65,7 @@ Every file is at most 600 lines; native code is called through `nanoui.objc` and
 - Takes longer than 123 s in one go (a dictation; a meeting is cut into pieces).
 - Only text is put back on the clipboard after a paste.
 - macOS only; an ad-hoc signed bundle asks for its permissions again after each rebuild.
+
+## License
+
+MIT: see [LICENSE](LICENSE). The Parakeet model is NVIDIA's, under the NVIDIA Open Model License, and is downloaded, not shipped here.
