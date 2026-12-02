@@ -413,6 +413,7 @@ pub const Live = struct {
             .copy => |words| nanoui.clipboard.writeText(words),
             .meeting => meeting_side.toggle(l),
             .sample_meeting => meeting_side.playSample(l),
+            .hide_window => if (l.window) |w| w.hide(),
             .dictate => {
                 l.from_button = true;
                 // The button taps, whatever the key's mode.

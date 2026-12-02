@@ -18,6 +18,7 @@ const models_page = @import("view_models.zig");
 const settings_page = @import("view_settings.zig");
 const meetings_page = @import("view_meetings.zig");
 const palette = @import("palette.zig");
+const keys = @import("view_keys.zig");
 
 pub const Page = enum {
     home,
@@ -59,6 +60,8 @@ pub const Action = union(enum) {
     copy: []const u8,
     /// Start or stop a take from the window's own button.
     dictate,
+    /// Put the window away (Escape with nothing open, ⌘W).
+    hide_window,
     /// Start recording a meeting, or stop the one being recorded.
     meeting,
     /// Play the sample call into a meeting, to see the page at work.
@@ -182,6 +185,8 @@ pub const State = struct {
             }
         }
         s.toaster.view(c);
+        // Last: what the page's own fields and dialogs did not take.
+        keys.handle(s, c);
     }
 
     fn sidebar(s: *State, c: *ui.Context) void {

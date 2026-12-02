@@ -514,3 +514,48 @@ test "the indicator: a wave while a take is on, still once it only says somethin
     t.frame();
     try testing.expectEqual(@as(f32, 0), h.appear);
 }
+
+test "the window by keyboard: pages, the search, Escape backing out and then putting the window away" {
+    var f: Fixture = undefined;
+    try f.init();
+    defer f.deinit();
+    for ([_][]const u8{ "Ship the zig build on Friday.", "Tell the team about nanoui.", "A third thought, about zig." }) |words| {
+        f.history.add(.{ .text = words, .raw = "", .seconds = 2, .ms = 80, .model = "Parakeet" }, 1000, null);
+    }
+    f.t.frame();
+    // The pages, in the sidebar's order; Settings by its own key too.
+    try testing.expect(f.t.shortcut(.{ .key = '2', .cmd = true }));
+    try testing.expectEqual(view.Page.history, f.state.page);
+    try testing.expect(f.t.shortcut(.{ .key = '6', .cmd = true }));
+    try testing.expectEqual(view.Page.settings, f.state.page);
+    try testing.expect(f.t.shortcut(.{ .key = '1', .cmd = true }));
+    try testing.expect(f.t.shortcut(.{ .key = ',', .cmd = true }));
+    try testing.expectEqual(view.Page.settings, f.state.page);
+
+    // ⌘F: History, to type a search in. Arrows go through what it shows.
+    try testing.expect(f.t.shortcut(.{ .key = 'f', .cmd = true }));
+    try testing.expectEqual(view.Page.history, f.state.page);
+    f.t.frame();
+    try testing.expect(f.state.matches.items.len >= 2);
+    const entries = f.state.history.entries.items;
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.down }));
+    try testing.expectEqual(@as(?u64, entries[f.state.matches.items[0]].id), f.state.selected);
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.down }));
+    try testing.expectEqual(@as(?u64, entries[f.state.matches.items[1]].id), f.state.selected);
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.up }));
+    try testing.expectEqual(@as(?u64, entries[f.state.matches.items[0]].id), f.state.selected);
+
+    // Escape: the detail closes, then the search empties, then the window goes.
+    f.state.search.set("zig");
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.escape }));
+    try testing.expectEqual(@as(?u64, null), f.state.selected);
+    try testing.expectEqual(@as(?std.meta.Tag(view.Action), null), f.probe.last());
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.escape }));
+    try testing.expectEqualStrings("", f.state.search.text());
+    try testing.expect(f.t.shortcut(.{ .key = ui.Shortcut.escape }));
+    try testing.expectEqual(@as(?std.meta.Tag(view.Action), .hide_window), f.probe.last());
+    // And ⌘W.
+    f.probe.asked.clearRetainingCapacity();
+    try testing.expect(f.t.shortcut(.{ .key = 'w', .cmd = true }));
+    try testing.expectEqual(@as(?std.meta.Tag(view.Action), .hide_window), f.probe.last());
+}
