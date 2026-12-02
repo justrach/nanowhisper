@@ -1,3 +1,5 @@
+<img src="assets/icon-512.png" width="96" alt="nanowhisper's icon: a voice's wave ending in a text caret">
+
 # nanowhisper
 
 Local voice dictation for the Mac: hold a key, speak, and the words are pasted where your cursor is. The window is drawn by [nanoui](https://github.com/justrach/nanoui); the speech model is NVIDIA's Parakeet Unified English, run by [nanoattention](https://github.com/justrach/nanoattention)'s Metal kernels inside the app. After the model's download nothing leaves the Mac.

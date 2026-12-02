@@ -14,5 +14,5 @@
             .hash = "nanoattention-0.3.5-H38coEDpRgB0Mktz-DDqCblZS9rMMBlGXo6unG98tTdk",
         },
     },
-    .paths = .{ "build.zig", "build.zig.zon", "src", "README.md", "LICENSE" },
+    .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "tools", "README.md", "LICENSE" },
 }

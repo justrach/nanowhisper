@@ -88,6 +88,7 @@ pub fn main(init: std.process.Init) !void {
         .min_height = 480,
         .title_bar = .hidden,
         .visible = false,
+        .icon = if (app.flags.hidden) null else @embedFile("icon"),
         .frame_autosave = if (app.flags.hidden) null else "nanowhisper.main",
         .should_close = .{ .ctx = &live, .func = Live.shouldClose },
         .content = .{ .view = .init(&live.state, State.view) },

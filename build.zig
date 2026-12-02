@@ -33,6 +33,8 @@ pub fn build(b: *std.Build) void {
         .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet } },
     }) });
     exe.root_module.addOptions("build_options", opts);
+    // The Dock's icon for a run from this folder; the bundle has its own.
+    exe.root_module.addAnonymousImport("icon", .{ .root_source_file = b.path("assets/icon-512.png") });
     link(exe.root_module);
     if (optimize != .debug) exe.root_module.strip = true;
     b.installArtifact(exe);
@@ -83,6 +85,7 @@ fn bundle(b: *std.Build, exe: *std.Build.Step.Compile, version: []const u8) std.
         \\  <key>CFBundleName</key><string>Nanowhisper</string>
         \\  <key>CFBundleDisplayName</key><string>Nanowhisper</string>
         \\  <key>CFBundlePackageType</key><string>APPL</string>
+        \\  <key>CFBundleIconFile</key><string>AppIcon</string>
         \\  <key>CFBundleShortVersionString</key><string>{s}</string>
         \\  <key>CFBundleVersion</key><string>{s}</string>
         \\  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
@@ -96,5 +99,7 @@ fn bundle(b: *std.Build, exe: *std.Build.Step.Compile, version: []const u8) std.
         \\
     , .{ version, version }));
     _ = wf.addCopyFile(exe.getEmittedBin(), "Contents/MacOS/nanowhisper");
+    // Drawn by tools/icon.swift, packed by tools/icns.sh.
+    _ = wf.addCopyFile(b.path("assets/AppIcon.icns"), "Contents/Resources/AppIcon.icns");
     return wf.getDirectory();
 }
