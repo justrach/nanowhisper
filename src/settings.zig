@@ -84,6 +84,8 @@ pub const Settings = struct {
     dock_icon: bool = true,
     /// Meetings can be recorded (the Meetings page). Off until asked for.
     meetings: bool = false,
+    /// The people on the other side of a meeting are told apart by voice.
+    speakers: bool = false,
     /// The welcome was finished.
     welcomed: bool = false,
     /// The model in use: a catalog id ("base.en") or a file's path. Owned.
@@ -113,6 +115,7 @@ pub const Settings = struct {
         s.join = s.flag("join") orelse true;
         s.dock_icon = s.flag("dock_icon") orelse true;
         s.meetings = s.flag("meetings") orelse false;
+        s.speakers = s.flag("speakers") orelse false;
         s.hud = s.choice(Hud, "hud") orelse .bottom;
         s.retention = s.choice(Retention, "retention") orelse .week;
         if (s.text("language")) |v| {

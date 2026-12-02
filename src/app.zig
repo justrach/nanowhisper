@@ -191,6 +191,7 @@ pub const Live = struct {
         system.setDockIcon(l.app, l.settings.dock_icon);
         l.state.login = system.opensAtLogin();
         model_side.tidying(l);
+        meeting_side.telling(l);
     }
 
     // ----- time -----

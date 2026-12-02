@@ -37,6 +37,7 @@ pub fn draw(s: *State, c: *ui.Context) void {
                     ui.text(c, m.title, .{ .size = 13, .weight = .medium });
                     if (i == models.recommended) kit.tag(c, "Recommended", .{ .status = .info, .pill = true });
                     if (m.kind == .cleanup) kit.tag(c, "Clean-up", .{ .status = .neutral, .pill = true });
+                    if (m.kind == .voices) kit.tag(c, "Meetings", .{ .status = .neutral, .pill = true });
                 }
                 ui.text(c, c.print("{s} {s}", .{ m.about, size(c, m.mb) }), .{ .size = 12, .color = th.muted, .wrap = true });
                 if (downloading and s.library.downloading == i) {
@@ -51,9 +52,10 @@ pub fn draw(s: *State, c: *ui.Context) void {
             const in_use = std.mem.eql(u8, s.settings.model, m.id);
             if (downloading and s.library.downloading == i) {
                 if (kit.button(c, "Cancel", .{ .variant = .ghost, .size = .sm }).clicked) s.host.do(.cancel_download);
-            } else if (here and m.kind == .cleanup) {
+            } else if (here and m.kind != .speech) {
                 // Used when its switch in Settings is on.
-                kit.tag(c, if (s.settings.cleanup) "In use" else "Here", .{ .status = if (s.settings.cleanup) .success else .neutral, .pill = true, .icon = "checkmark" });
+                const on = if (m.kind == .cleanup) s.settings.cleanup else s.settings.meetings and s.settings.speakers;
+                kit.tag(c, if (on) "In use" else "Here", .{ .status = if (on) .success else .neutral, .pill = true, .icon = "checkmark" });
             } else if (here and in_use) {
                 inUse(s, c);
             } else if (here) {

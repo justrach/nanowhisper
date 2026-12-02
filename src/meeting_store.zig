@@ -1,7 +1,8 @@
 //! Meetings on disk: a folder each under the app's data folder,
 //!
 //!   meetings/<id>/manifest.json     id, title, started, ended, duration_ms, state
-//!   meetings/<id>/transcript.jsonl  a turn a line: start_ms, end_ms, speaker, text
+//!   meetings/<id>/transcript.jsonl  a turn a line: start_ms, end_ms, speaker, text,
+//!                                   and voice when theirs were told apart
 //!
 //! written as the meeting goes (a turn is appended the moment it is
 //! transcribed, so a crash loses nothing already written) and read back
@@ -26,7 +27,20 @@ pub const Turn = struct {
     end_ms: u64 = 0,
     speaker: Speaker = .you,
     text: []const u8 = "",
+    /// Which of the people on the other side spoke, counted from one in
+    /// the order they were first heard; null when voices were not told
+    /// apart, or this one could not be.
+    voice: ?u8 = null,
+
+    /// "You", "Them", or "Speaker 2" when their voice is known.
+    pub fn name(t: Turn, buf: *[16]u8) []const u8 {
+        const v = t.voice orelse return t.speaker.label();
+        return if (t.speaker == .them) std.fmt.bufPrint(buf, "Speaker {d}", .{v}) catch "Them" else "You";
+    }
 };
+
+/// How a turn is written as JSON: a voice not known is left out.
+pub const as_json: std.json.Stringify.Options = .{ .emit_null_optional_fields = false };
 
 pub const State = enum {
     recording,
@@ -119,7 +133,7 @@ pub const Store = struct {
         if (!validId(id)) return error.NoMeeting;
         const p = try s.path(s.gpa, id, "transcript.jsonl");
         defer s.gpa.free(p);
-        const line = try std.json.Stringify.valueAlloc(s.gpa, turn, .{});
+        const line = try std.json.Stringify.valueAlloc(s.gpa, turn, as_json);
         defer s.gpa.free(line);
         const f = try std.Io.Dir.cwd().createFile(s.io, p, .{ .truncate = false });
         defer f.close(s.io);
@@ -238,7 +252,8 @@ pub fn clock(buf: []u8, ms: u64) []const u8 {
 /// A turn as a line of text: "[4:07] You: Sounds good."
 pub fn writeTurn(w: *std.Io.Writer, t: Turn) !void {
     var buf: [16]u8 = undefined;
-    try w.print("[{s}] {s}: {s}\n", .{ clock(&buf, t.start_ms), t.speaker.label(), t.text });
+    var who: [16]u8 = undefined;
+    try w.print("[{s}] {s}: {s}\n", .{ clock(&buf, t.start_ms), t.name(&who), t.text });
 }
 
 const testing = std.testing;
@@ -286,6 +301,14 @@ test "a meeting is written as it goes and read back in the order spoken" {
     const p = try s.path(a, m.id, "transcript.jsonl");
     const raw = try std.Io.Dir.cwd().readFileAlloc(testing.io, p, a, .limited(1 << 20));
     try testing.expect(std.mem.startsWith(u8, raw, "{\"start_ms\":4200,\"end_ms\":5100,\"speaker\":\"you\",\"text\":\"Sounds good.\"}\n"));
+
+    // A voice told apart is written with its turn, and read back.
+    try s.append(m.id, .{ .start_ms = 6000, .end_ms = 7000, .speaker = .them, .text = "Next.", .voice = 2 });
+    const again = try s.turns(a, m.id);
+    try testing.expectEqual(@as(?u8, 2), again[2].voice);
+    try testing.expectEqual(@as(?u8, null), again[0].voice);
+    const now = try std.Io.Dir.cwd().readFileAlloc(testing.io, p, a, .limited(1 << 20));
+    try testing.expect(std.mem.endsWith(u8, now, "\"text\":\"Next.\",\"voice\":2}\n"));
 }
 
 test "meetings list newest first, search in any capitals, and delete" {
@@ -366,4 +389,6 @@ test "the clock" {
     defer line.deinit();
     try writeTurn(&line.writer, .{ .start_ms = 247_300, .end_ms = 249_000, .speaker = .them, .text = "Sounds good." });
     try testing.expectEqualStrings("[4:07] Them: Sounds good.\n", line.written());
+    try writeTurn(&line.writer, .{ .start_ms = 250_000, .end_ms = 251_000, .speaker = .them, .text = "Agreed.", .voice = 2 });
+    try testing.expect(std.mem.endsWith(u8, line.written(), "[4:10] Speaker 2: Agreed.\n"));
 }

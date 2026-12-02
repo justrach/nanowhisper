@@ -13,7 +13,9 @@
 //! kept apart from theirs coming out of the speakers (meeting_echo.zig): a
 //! piece of the microphone that is all them is never transcribed, and your
 //! words wait for theirs, so that a sentence of theirs the microphone heard
-//! too can be taken out of yours.
+//! too can be taken out of yours. Their side may first be told apart by
+//! voice (meeting_voices.zig): a piece of theirs then comes back in parts,
+//! one for each person who spoke in it, and each is written under its voice.
 const std = @import("std");
 const engine_mod = @import("engine.zig");
 const text = @import("text.zig");
@@ -27,6 +29,7 @@ pub const Manifest = store_mod.Manifest;
 const cut_mod = @import("meeting_cut.zig");
 const echo = @import("meeting_echo.zig");
 const words_mod = @import("meeting_words.zig");
+const voices = @import("meeting_voices.zig");
 
 pub const sample_rate = cut_mod.sample_rate;
 /// `meetings replay` sets this: what each piece of yours was judged to be, on stderr.
@@ -67,6 +70,15 @@ pub const Session = struct {
     theirs: std.ArrayList(Said) = .empty,
     /// Pieces of the microphone that were the other side and nothing else.
     echoes: u32 = 0,
+    /// Tells the other side's voices apart, when the app has it on. Not
+    /// owned; it must use the same `gpa`.
+    teller: ?*voices.Teller = null,
+    /// Their pieces the teller has.
+    sorting: std.ArrayList(Sorting) = .empty,
+    /// The number each voice is written under: they count from one, in the
+    /// order their words were first written.
+    shown: [voices.Voices.max]u8 = @splat(0),
+    speakers: u8 = 0,
 
     /// Set on the number of every piece queued, so the app can tell a
     /// meeting's answers from a dictation's.
@@ -85,8 +97,9 @@ pub const Session = struct {
     /// As many words in a row, the same as theirs, are theirs.
     const echo_run = 4;
 
-    const Waiting = struct { id: u64, speaker: Speaker, start_ms: u64, end_ms: u64, remote: bool = false, undecided: bool = false };
-    const Said = struct { start_ms: u64, end_ms: u64, text: []u8, undecided: bool = false };
+    const Waiting = struct { id: u64, speaker: Speaker, start_ms: u64, end_ms: u64, remote: bool = false, undecided: bool = false, voice: ?u8 = null };
+    const Said = struct { start_ms: u64, end_ms: u64, text: []u8, undecided: bool = false, voice: ?u8 = null };
+    const Sorting = struct { id: u64, start_ms: u64, end_ms: u64, at: u64 };
 
     /// Begins a meeting at `now`: its folder and its manifest.
     pub fn begin(gpa: std.mem.Allocator, store: *Store, engine: *engine_mod.Engine, now: i64, title: []const u8) !Session {
@@ -110,6 +123,7 @@ pub const Session = struct {
         for (s.theirs.items) |x| s.gpa.free(x.text);
         s.theirs.deinit(s.gpa);
         s.heard.deinit(s.gpa);
+        s.sorting.deinit(s.gpa);
         s.waiting.deinit(s.gpa);
         s.gpa.free(s.manifest.id);
         s.gpa.free(s.manifest.title);
@@ -166,7 +180,7 @@ pub const Session = struct {
             s.gpa.free(words);
             return true;
         }
-        const it: Said = .{ .start_ms = w.start_ms, .end_ms = w.end_ms, .text = words, .undecided = w.undecided };
+        const it: Said = .{ .start_ms = w.start_ms, .end_ms = w.end_ms, .text = words, .undecided = w.undecided, .voice = w.voice };
         if (w.speaker == .you and w.remote) {
             // The other side was speaking meanwhile: your words wait for theirs.
             s.said.append(s.gpa, it) catch s.gpa.free(words);
@@ -178,14 +192,40 @@ pub const Session = struct {
     }
 
     fn write(s: *Session, speaker: Speaker, it: Said) void {
-        s.store.append(s.manifest.id, .{ .start_ms = it.start_ms, .end_ms = it.end_ms, .speaker = speaker, .text = it.text }) catch return;
+        var turn: Turn = .{ .start_ms = it.start_ms, .end_ms = it.end_ms, .speaker = speaker, .text = it.text };
+        if (it.voice) |v| {
+            if (s.shown[v] == 0) {
+                s.speakers += 1;
+                s.shown[v] = s.speakers;
+            }
+            turn.voice = s.shown[v];
+        }
+        s.store.append(s.manifest.id, turn) catch return;
         s.turns += 1;
+    }
+
+    /// A piece of theirs back from the teller. True when it was this
+    /// meeting's: each part goes to the engine, to be written under its
+    /// voice. The answer stays the caller's.
+    pub fn told(s: *Session, a: voices.Answer) bool {
+        const p = for (s.sorting.items, 0..) |x, i| {
+            if (x.id == a.id) break s.sorting.orderedRemove(i);
+        } else return false;
+        for (a.parts) |part| {
+            const start_ms = @max(p.start_ms, ms(p.at + part.from));
+            const end_ms = @min(p.end_ms, ms(p.at + part.to));
+            if (end_ms <= start_ms) continue;
+            const samples = s.gpa.dupe(f32, a.samples[part.from..part.to]) catch continue;
+            s.send(.{ .id = 0, .speaker = .them, .start_ms = start_ms, .end_ms = end_ms, .voice = part.voice }, samples);
+        }
+        s.settle();
+        return true;
     }
 
     /// Whether the meeting is over and every piece has been answered. The
     /// first time it is, the manifest is written as done.
     pub fn finished(s: *Session) bool {
-        if (!s.ended or s.waiting.items.len > 0 or s.held.items.len > 0 or s.said.items.len > 0) return false;
+        if (!s.ended or s.waiting.items.len > 0 or s.sorting.items.len > 0 or s.held.items.len > 0 or s.said.items.len > 0) return false;
         if (s.manifest.state != .done) {
             s.manifest.state = .done;
             s.store.save(s.manifest) catch {};
@@ -194,10 +234,20 @@ pub const Session = struct {
     }
 
     /// The pieces that closed: theirs go to the engine, which owns their
-    /// samples; yours wait to be judged (`settle`).
+    /// samples (by way of the teller, if voices are told apart: `told`);
+    /// yours wait to be judged (`settle`).
     fn queue(s: *Session, speaker: Speaker) void {
         for (s.closed.items) |p| {
-            if (speaker == .you) s.held.append(s.gpa, p) catch s.gpa.free(p.samples) else s.send(.{ .id = 0, .speaker = .them, .start_ms = p.start_ms, .end_ms = p.end_ms }, p.samples);
+            if (speaker == .you) {
+                s.held.append(s.gpa, p) catch s.gpa.free(p.samples);
+            } else if (s.teller != null and s.teller.?.ready()) {
+                s.sorting.append(s.gpa, .{ .id = s.next, .start_ms = p.start_ms, .end_ms = p.end_ms, .at = p.at }) catch {
+                    s.gpa.free(p.samples);
+                    continue;
+                };
+                s.next += 1;
+                s.teller.?.ask(s.next - 1, p.samples);
+            } else s.send(.{ .id = 0, .speaker = .them, .start_ms = p.start_ms, .end_ms = p.end_ms }, p.samples);
         }
         s.closed.clearRetainingCapacity();
     }
@@ -311,212 +361,10 @@ pub const Session = struct {
     /// none of it is still with the engine, or still being said.
     fn theirsWritten(s: *const Session, upto_ms: u64) bool {
         for (s.waiting.items) |w| if (w.speaker == .them and w.start_ms < upto_ms) return false;
+        for (s.sorting.items) |p| if (p.start_ms < upto_ms) return false;
         if (s.ended) return true;
         if (!s.theyReached(upto_ms)) return false;
         const seg = &s.streams[1];
         return seg.voiced == 0 or ms(seg.origin + seg.first) >= upto_ms;
     }
 };
-
-const testing = std.testing;
-const say = cut_mod.say;
-const free = cut_mod.free;
-
-/// A model that writes how long each piece was, or what a test tells it to.
-const Fake = struct {
-    io: std.Io,
-    woken: std.Io.Semaphore = .{ .permits = 0 },
-    say: ?[]const u8 = null,
-    /// What to write for each piece in turn, when given.
-    lines: []const []const u8 = &.{},
-    line: std.atomic.Value(usize) = .init(0),
-
-    fn backend(x: *Fake) engine_mod.Backend {
-        return .{ .ctx = x, .load = load, .transcribe = transcribe, .unload = unload };
-    }
-    fn load(_: *anyopaque, _: [:0]const u8) anyerror!void {}
-    fn unload(_: *anyopaque) void {}
-    fn transcribe(ctx: *anyopaque, gpa: std.mem.Allocator, samples: []const f32) anyerror![]u8 {
-        const x: *Fake = @ptrCast(@alignCast(ctx));
-        if (x.say) |words| return gpa.dupe(u8, words);
-        if (x.lines.len > 0) return gpa.dupe(u8, x.lines[@min(x.lines.len - 1, x.line.fetchAdd(1, .monotonic))]);
-        return std.fmt.allocPrint(gpa, " heard  {d} ms [BLANK_AUDIO]", .{samples.len * 1000 / sample_rate});
-    }
-    fn wake(ctx: *anyopaque) void {
-        const x: *Fake = @ptrCast(@alignCast(ctx));
-        x.woken.post(x.io);
-    }
-    /// Waits for `n` answers and gives each to the session.
-    fn answers(x: *Fake, e: *engine_mod.Engine, s: *Session, n: usize) !void {
-        for (0..n) |_| {
-            x.woken.waitUncancelable(x.io);
-            const r = e.take().?;
-            defer e.gpa.free(r.text);
-            try testing.expect(s.wrote(r));
-        }
-    }
-};
-
-test "a meeting: both streams cut, transcribed on the engine's thread, written as turns" {
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
-    defer gpa.free(dir);
-    var store = try Store.init(gpa, testing.io, dir);
-    defer store.deinit();
-    var fake: Fake = .{ .io = testing.io };
-    var e: engine_mod.Engine = .{ .gpa = gpa, .io = testing.io, .backend = fake.backend(), .notify = .{ .ctx = &fake, .func = Fake.wake } };
-    try e.start();
-    defer e.stop();
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const a = arena.allocator();
-
-    var s = try Session.begin(gpa, &store, &e, 1_796_000_000, "Standup");
-    defer s.deinit();
-    s.replacements = "heard => caught";
-    try testing.expectEqual(store_mod.State.recording, (try store.manifest(a, s.manifest.id)).state);
-
-    var heard: std.ArrayList(f32) = .empty;
-    defer heard.deinit(gpa);
-    // You, from the start: a second of speech, then quiet.
-    try say(&heard, 500, 0);
-    try say(&heard, 1000, 0.1);
-    try say(&heard, 2500, 0);
-    s.feed(.you, heard.items, 4000);
-    // Them: the Mac's sound only began running 10 s in.
-    heard.clearRetainingCapacity();
-    try say(&heard, 400, 0);
-    try say(&heard, 2000, 0.1);
-    try say(&heard, 1600, 0);
-    s.feed(.them, heard.items, 14_000);
-    try testing.expectEqual(@as(usize, 2), s.waiting.items.len);
-    try fake.answers(&e, &s, 2);
-
-    // A dictation's answer is not the meeting's.
-    try testing.expect(!s.wrote(.{ .id = 7, .text = &.{} }));
-    // Them again, cut off by Stop in the middle of a word: still written.
-    heard.clearRetainingCapacity();
-    try say(&heard, 800, 0.1);
-    s.feed(.them, heard.items, 14_800);
-    try testing.expect(!s.finished());
-    s.end(1_796_000_015, 15_000);
-    try testing.expect(!s.finished());
-    try testing.expectEqual(store_mod.State.finishing, (try store.manifest(a, s.manifest.id)).state);
-    // Sound after the end is not the meeting's.
-    s.feed(.you, heard.items, 16_000);
-    try fake.answers(&e, &s, 1);
-    try testing.expect(s.finished());
-
-    const m = try store.manifest(a, s.manifest.id);
-    try testing.expectEqual(store_mod.State.done, m.state);
-    try testing.expectEqual(@as(u64, 15_000), m.duration_ms);
-    try testing.expectEqual(@as(i64, 1_796_000_015), m.ended);
-    const turns = try store.turns(a, s.manifest.id);
-    try testing.expectEqual(@as(usize, 3), turns.len);
-    try testing.expectEqual(Speaker.you, turns[0].speaker);
-    try testing.expectEqual(@as(u64, 500), turns[0].start_ms);
-    try testing.expectEqual(@as(u64, 1500), turns[0].end_ms);
-    // Tidied, and the user's replacements applied.
-    try testing.expectEqualStrings("caught 1960 ms", turns[0].text);
-    try testing.expectEqual(Speaker.them, turns[1].speaker);
-    try testing.expectEqual(@as(u64, 10_400), turns[1].start_ms);
-    try testing.expectEqual(@as(u64, 12_400), turns[1].end_ms);
-    try testing.expectEqual(@as(u64, 14_000), turns[2].start_ms);
-    try testing.expectEqual(@as(u32, 3), s.turns);
-}
-
-test "a piece the model has no words for, or fails on, leaves no turn" {
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
-    defer gpa.free(dir);
-    var store = try Store.init(gpa, testing.io, dir);
-    defer store.deinit();
-    var fake: Fake = .{ .io = testing.io, .say = " [BLANK_AUDIO] ." };
-    var e: engine_mod.Engine = .{ .gpa = gpa, .io = testing.io, .backend = fake.backend(), .notify = .{ .ctx = &fake, .func = Fake.wake } };
-    try e.start();
-    defer e.stop();
-    var s = try Session.begin(gpa, &store, &e, 1_796_000_000, "Quiet");
-    defer s.deinit();
-    var heard: std.ArrayList(f32) = .empty;
-    defer heard.deinit(gpa);
-    try say(&heard, 200, 0);
-    try say(&heard, 900, 0.1);
-    s.feed(.you, heard.items, 1100);
-    s.end(1_796_000_002, 1100);
-    try fake.answers(&e, &s, 1);
-    try testing.expect(s.wrote(.{ .id = Session.id_bit | 99, .text = &.{}, .failed = true }) == false);
-    try testing.expect(s.finished());
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    try testing.expectEqual(@as(usize, 0), (try store.turns(arena.allocator(), s.manifest.id)).len);
-    try testing.expectEqual(@as(u32, 0), s.turns);
-}
-
-test "the other side out of the speakers is not written as you; what you say over them is" {
-    const gpa = testing.allocator;
-    var tmp = testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
-    defer gpa.free(dir);
-    var store = try Store.init(gpa, testing.io, dir);
-    defer store.deinit();
-    var fake: Fake = .{ .io = testing.io, .lines = &.{ "Hello from the other side of the call.", "and I agree", "of course", "Let us start.", "Second thing." } };
-    var e: engine_mod.Engine = .{ .gpa = gpa, .io = testing.io, .backend = fake.backend(), .notify = .{ .ctx = &fake, .func = Fake.wake } };
-    try e.start();
-    defer e.stop();
-    var s = try Session.begin(gpa, &store, &e, 1_796_000_000, "Call");
-    defer s.deinit();
-
-    // They speak from 1 to 5 s and from 11 to 14 s, their voice wavering as a
-    // voice does; you speak from 4 to 5.5 s (over them) and from 8 to 9.5 s.
-    // The microphone hears you, a faint room, and them a tenth of a second
-    // later at a third of their loudness.
-    const n = samplesIn(16_500);
-    const sys = try gpa.alloc(f32, n);
-    defer gpa.free(sys);
-    const mic = try gpa.alloc(f32, n);
-    defer gpa.free(mic);
-    for (sys, mic, 0..) |*y, *x, i| {
-        const t = i * 1000 / sample_rate;
-        const sign: f32 = if (i % 2 == 0) 1 else -1;
-        const they = (t >= 1000 and t < 5000) or (t >= 11_000 and t < 14_000);
-        const you = (t >= 4000 and t < 5500) or (t >= 8000 and t < 9500);
-        y.* = if (they) sign * 0.1 * (0.5 + 0.125 * @as(f32, @floatFromInt(t / 100 * 7 % 5))) else 0;
-        x.* = sign * 0.0005 + if (you) sign * 0.2 else 0;
-    }
-    for (samplesIn(100)..n) |i| mic[i] += sys[i - samplesIn(100)] / 3;
-
-    // As the app feeds them: a quarter of a second at a time, the engine answering as it goes.
-    var at: usize = 0;
-    var answered: usize = 0;
-    while (at < n) {
-        const step = @min(samplesIn(250), n - at);
-        s.feed(.you, mic[at..][0..step], (at + step) * 1000 / sample_rate);
-        s.feed(.them, sys[at..][0..step], (at + step) * 1000 / sample_rate);
-        at += step;
-        while (answered < s.next - 1) : (answered += 1) try fake.answers(&e, &s, 1);
-    }
-    s.end(1_796_000_017, 16_500);
-    while (answered < s.next - 1) : (answered += 1) try fake.answers(&e, &s, 1);
-    try testing.expect(s.finished());
-
-    var arena: std.heap.ArenaAllocator = .init(gpa);
-    defer arena.deinit();
-    const turns = try store.turns(arena.allocator(), s.manifest.id);
-    // Their second stretch reached the microphone alone: never transcribed.
-    // Your piece that began under their first was cut where they stopped.
-    try testing.expectEqual(@as(u32, 1), s.echoes);
-    try testing.expectEqual(@as(usize, 5), turns.len);
-    var yours: usize = 0;
-    for (turns) |t| {
-        if (t.speaker != .you) continue;
-        yours += 1;
-        try testing.expect(std.mem.indexOf(u8, t.text, "agree") != null or std.mem.indexOf(u8, t.text, "course") != null or std.mem.indexOf(u8, t.text, "start") != null);
-        try testing.expect(std.mem.indexOf(u8, t.text, "other side") == null);
-    }
-    try testing.expectEqual(@as(usize, 3), yours);
-}

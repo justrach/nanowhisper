@@ -38,7 +38,7 @@ pub fn main(init: std.process.Init) !void {
         if (std.mem.eql(u8, args[1], "meetings") and args.len == 5 and std.mem.eql(u8, args[2], "probe"))
             std.process.exit(@import("meeting_probe.zig").run(init.gpa, init.io, std.fmt.parseInt(u32, args[3], 10) catch 8, args[4]));
         if (std.mem.eql(u8, args[1], "meetings") and args.len == 5 and std.mem.eql(u8, args[2], "replay"))
-            std.process.exit(@import("meeting_probe.zig").replay(init.gpa, init.io, args[3], args[4], defaultModel(init) orelse ""));
+            std.process.exit(@import("meeting_probe.zig").replay(init.gpa, init.io, args[3], args[4], defaultModel(init) orelse "", voiceModel(init)));
         if (std.mem.eql(u8, args[1], "meetings")) std.process.exit(cli.meetings(init.gpa, init.io, args[2..], data));
         var lazy: cli.LazyModel = .{ .gpa = init.gpa, .io = init.io, .checkpoint = defaultModel(init) };
         defer lazy.deinit();
@@ -139,6 +139,17 @@ pub fn main(init: std.process.Init) !void {
 
 /// The checkpoint `transcribe` uses when none is named: $NANOWHISPER_MODEL,
 /// else the one the app downloaded.
+/// The voice model's folder: NANOWHISPER_VOICES, or the catalog's if it is here.
+fn voiceModel(init: std.process.Init) ?[]const u8 {
+    if (init.environ_map.get("NANOWHISPER_VOICES")) |m| return m;
+    const a = init.arena.allocator();
+    const data = nanoui.path(a, .data, "nanowhisper") catch return null;
+    const folder = std.fs.path.join(a, &.{ data, "models", models.catalog[models.voices].id }) catch return null;
+    const weights = std.fs.path.join(a, &.{ folder, "model.safetensors" }) catch return null;
+    std.Io.Dir.cwd().access(init.io, weights, .{}) catch return null;
+    return folder;
+}
+
 fn defaultModel(init: std.process.Init) ?[]const u8 {
     if (init.environ_map.get("NANOWHISPER_MODEL")) |m| return m;
     const a = init.arena.allocator();

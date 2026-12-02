@@ -143,7 +143,7 @@ pub fn meetings(gpa: std.mem.Allocator, io: std.Io, args: []const []const u8, da
         const m = store.manifest(a, id) catch return fail("nanowhisper: no meeting has the id \"{s}\" (`nanowhisper meetings list` gives them)\n", .{id});
         if (!json) o.print("{s}\n{s}\n\n", .{ m.title, mcp.when(a, m.started) }) catch return 1;
         for (store.turns(a, id) catch return 1) |t| {
-            if (json) o.print("{f}\n", .{std.json.fmt(t, .{})}) catch return 1 else meeting_store.writeTurn(o, t) catch return 1;
+            if (json) o.print("{f}\n", .{std.json.fmt(t, meeting_store.as_json)}) catch return 1 else meeting_store.writeTurn(o, t) catch return 1;
         }
     } else return fail("{s}", .{meetings_usage});
     o.flush() catch return 1;

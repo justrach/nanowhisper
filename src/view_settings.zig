@@ -103,6 +103,19 @@ pub fn draw(s: *State, c: *ui.Context) void {
             st.setFlag("meetings", on);
             s.host.do(.settings_changed);
         }
+        if (st.meetings) {
+            ui.divider(c);
+            if (s.library.installed(models.catalog[models.voices].id)) {
+                if (flag(c, "Tell their voices apart", "The people on the other side are written as Speaker 1, Speaker 2 and so on, by the sound of their voices. A voice is only a number within one meeting: none is kept, and none is given a name.", st.speakers)) |on| {
+                    st.setFlag("speakers", on);
+                    s.host.do(.settings_changed);
+                }
+            } else {
+                const line = view.row(c, "Tell their voices apart", "The people on the other side are written as Speaker 1, Speaker 2 and so on. It needs its model first (27 MB, on the Models page).");
+                defer line.end();
+                if (kit.button(c, "Models", .{ .size = .sm, .variant = .ghost }).clicked) s.page = .models;
+            }
+        }
     }
 
     {

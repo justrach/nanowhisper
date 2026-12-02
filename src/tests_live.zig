@@ -203,3 +203,106 @@ test "the sample call is spoken, played into a meeting, and written as its six l
     }
     if (std.c.getenv("NANOWHISPER_TEST_PRINT") != null) for (turns) |t| std.debug.print("[{d}] {s}: {s}\n", .{ t.start_ms, t.speaker.label(), t.text });
 }
+
+test "three of the Mac's voices on the other side of a call are written as three speakers" {
+    const model = std.c.getenv("NANOWHISPER_TEST_MODEL") orelse return error.SkipZigTest;
+    const voice_model = std.c.getenv("NANOWHISPER_TEST_VOICES") orelse return error.SkipZigTest;
+    const meeting = @import("meeting.zig");
+    const voices = @import("meeting_voices.zig");
+    const gpa = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(dir);
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    // Spoken to files, never aloud; laid end to end with the pauses of a
+    // conversation, some too short to cut a piece at.
+    const Line = struct { who: []const u8, pause_ms: u32, text: []const u8, from_ms: u64 = 0, to_ms: u64 = 0 };
+    var lines = [_]Line{
+        .{ .who = "Daniel", .pause_ms = 500, .text = "Good morning everyone. Shall we start with the quarterly numbers?" },
+        .{ .who = "Samantha", .pause_ms = 600, .text = "Sure. Revenue is up twelve percent, mostly from the new enterprise plan." },
+        .{ .who = "Rishi", .pause_ms = 200, .text = "That matches what we see in support. Ticket volume went up, but response times held steady." },
+        .{ .who = "Daniel", .pause_ms = 900, .text = "Great. And what about the hiring plan for next quarter?" },
+        .{ .who = "Samantha", .pause_ms = 150, .text = "We have two offers out, and a third candidate is coming in on Thursday." },
+        .{ .who = "Rishi", .pause_ms = 300, .text = "I can sit in on that interview if it helps." },
+    };
+    var track: std.ArrayList(f32) = .empty;
+    for (&lines, 0..) |*line, i| {
+        const path = try std.fmt.allocPrint(a, "{s}/line{d}.wav", .{ dir, i });
+        var child = try std.process.spawn(io, .{ .argv = &.{ "/usr/bin/say", "-v", line.who, "-o", path, "--file-format=WAVE", "--data-format=LEI16@16000", line.text }, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+        const term = try child.wait(io);
+        // A Mac without these voices cannot run this.
+        if (term != .exited or term.exited != 0) return error.SkipZigTest;
+        const spoken = try asr.wav.decode(a, try std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20)));
+        try track.appendNTimes(a, 0, line.pause_ms * asr.sample_rate / 1000);
+        line.from_ms = track.items.len * 1000 / asr.sample_rate;
+        try track.appendSlice(a, spoken);
+        line.to_ms = track.items.len * 1000 / asr.sample_rate;
+    }
+    try track.appendNTimes(a, 0, asr.sample_rate);
+
+    var store = try meeting.Store.init(gpa, io, dir);
+    defer store.deinit();
+    var parakeet: Parakeet = .{ .gpa = gpa, .io = io };
+    var woken: Woken = .{};
+    var e: engine_mod.Engine = .{ .gpa = gpa, .io = io, .backend = parakeet.backend(), .notify = .{ .ctx = &woken, .func = Woken.wake } };
+    try e.start();
+    defer e.stop();
+    e.load(std.mem.span(model));
+    woken.sem.waitUncancelable(io);
+    try testing.expectEqual(engine_mod.Status.ready, e.status.load(.acquire));
+    var teller: voices.Teller = .{ .gpa = gpa, .io = io, .notify = .{ .ctx = &woken, .func = Woken.wake } };
+    try teller.start();
+    defer teller.stop();
+    teller.load(std.mem.span(voice_model));
+    woken.sem.waitUncancelable(io);
+    try testing.expect(teller.ready());
+
+    var s = try meeting.Session.begin(gpa, &store, &e, 1_796_000_000, "Call");
+    defer s.deinit();
+    s.teller = &teller;
+    const step = asr.sample_rate / 4;
+    var at: usize = 0;
+    while (at < track.items.len) {
+        const n = @min(step, track.items.len - at);
+        at += n;
+        s.feed(.them, track.items[at - n ..][0..n], at * 1000 / asr.sample_rate);
+    }
+    s.end(1_796_000_000, track.items.len * 1000 / asr.sample_rate);
+    while (!s.finished()) {
+        woken.sem.waitUncancelable(io);
+        while (teller.take()) |t| {
+            defer t.deinit(gpa);
+            try testing.expect(s.told(t));
+        }
+        while (e.take()) |r| {
+            defer gpa.free(r.text);
+            try testing.expect(!r.failed and s.wrote(r));
+        }
+    }
+
+    // Each speaker number is one person, each person one number, and all three are there.
+    const turns = try store.turns(a, s.manifest.id);
+    var whose: [voices.Voices.max + 1]?[]const u8 = @splat(null);
+    var named: usize = 0;
+    for (turns) |t| {
+        var buf: [16]u8 = undefined;
+        if (std.c.getenv("NANOWHISPER_TEST_PRINT") != null) std.debug.print("[{d}-{d}] {s}: {s}\n", .{ t.start_ms, t.end_ms, t.name(&buf), t.text });
+        const v = t.voice orelse continue;
+        const mid = (t.start_ms + t.end_ms) / 2;
+        const line = for (lines) |l| {
+            if (mid >= l.from_ms and mid < l.to_ms) break l;
+        } else continue;
+        if (whose[v]) |who| try testing.expectEqualStrings(who, line.who) else {
+            for (whose) |other| if (other) |who| try testing.expect(!std.mem.eql(u8, who, line.who));
+            whose[v] = line.who;
+        }
+        named += 1;
+    }
+    try testing.expect(whose[1] != null and whose[2] != null and whose[3] != null);
+    try testing.expect(named >= lines.len - 1);
+}

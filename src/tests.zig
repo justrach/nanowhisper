@@ -18,9 +18,11 @@ test {
     _ = @import("resample.zig");
     _ = @import("meeting_store.zig");
     _ = @import("meeting.zig");
+    _ = @import("tests_meeting.zig");
     _ = @import("meeting_cut.zig");
     _ = @import("meeting_echo.zig");
     _ = @import("meeting_words.zig");
+    _ = @import("meeting_voices.zig");
     _ = @import("cleanup.zig");
     _ = @import("meeting_audio_mac.zig");
     _ = @import("view_meeting_card.zig");

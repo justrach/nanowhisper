@@ -259,6 +259,8 @@ test "meetings: off until switched on, then ready, with a button that asks the a
     try f.t.clickText("Settings");
     f.t.settle(1);
     try testing.expect(f.t.hasText("Record a call from the Meetings page: your side from the microphone, the other side from what the Mac plays, both written on this Mac. Off, nothing of the kind is ever heard."));
+    // Telling their voices apart is offered with it, and wants its model first.
+    try testing.expect(f.t.hasText("Tell their voices apart") and f.t.hasText("The people on the other side are written as Speaker 1, Speaker 2 and so on. It needs its model first (27 MB, on the Models page)."));
     f.settings.setFlag("meetings", false);
     try f.t.clickText("Meetings");
     f.t.settle(1);
@@ -282,7 +284,7 @@ test "meetings: the last one from ready, all of them as cards, one as its turns,
     try f.meetings.save(done);
     var new = try f.meetings.create(a, 980, "Standup");
     try f.meetings.append(new.id, .{ .start_ms = 4000, .end_ms = 6000, .speaker = .you, .text = "Nothing blocking." });
-    try f.meetings.append(new.id, .{ .start_ms = 500, .end_ms = 3500, .speaker = .them, .text = "Anything in the way?" });
+    try f.meetings.append(new.id, .{ .start_ms = 500, .end_ms = 3500, .speaker = .them, .text = "Anything in the way?", .voice = 2 });
     new.state = .done;
     new.duration_ms = 247_000;
     try f.meetings.save(new);
@@ -306,13 +308,14 @@ test "meetings: the last one from ready, all of them as cards, one as its turns,
     f.t.settle(1);
     try testing.expect(f.t.hasText("Saved"));
     try testing.expect(f.t.hasText("Who spoke when"));
-    try testing.expect(f.t.hasText("Them") and f.t.hasText("You"));
+    // Their voices were told apart in this one: the turn is under its speaker.
+    try testing.expect(f.t.hasText("Speaker 2") and f.t.hasText("You"));
     try testing.expect(f.t.hasText("0:00") and f.t.hasText("0:04") and f.t.hasText("4:07"));
     try testing.expect(f.t.hasText("40%"));
     try testing.expect(f.t.findText("Anything in the way?").?.y < f.t.findText("Nothing blocking.").?.y);
     try f.t.clickText("Copy transcript");
     f.t.settle(1);
-    try testing.expectEqualStrings("[0:00] Them: Anything in the way?\n[0:04] You: Nothing blocking.\n", f.probe.copied[0..f.probe.copied_len]);
+    try testing.expectEqualStrings("[0:00] Speaker 2: Anything in the way?\n[0:04] You: Nothing blocking.\n", f.probe.copied[0..f.probe.copied_len]);
     // The button says so itself, for a moment.
     try testing.expect(f.t.hasText("Copied") and !f.t.hasText("Copy transcript"));
     f.t.advance(2);

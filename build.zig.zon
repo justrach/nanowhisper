@@ -8,11 +8,11 @@
             .url = "git+https://github.com/justrach/nanoui?ref=v0.14.13#29bd2f37b347a8cc9f81b0c38b52580d73eeb92c",
             .hash = "nanoui-0.14.13-we0KMYBiZwDUWsln0omuafR20TJoXw46X5GZmFoxamJk",
         },
-        // The engines: nanoattention's Parakeet kernels (speech) and its
-        // language engine (the clean-up model).
+        // The engines: nanoattention's Parakeet kernels (speech), its
+        // language engine (the clean-up model) and its voice network.
         .nanoattention = .{
-            .url = "git+https://github.com/justrach/nanoattention?ref=main#6d02bd023af8193e2cb001ec5850361f52111f88",
-            .hash = "nanoattention-0.3.6+1-H38coIKqRwDeHysJEIareTaFTz9CMatDqqbNHsZLiWgi",
+            .url = "git+https://github.com/justrach/nanoattention?ref=main#56a44b9ace39cdc0b7a6ee40ab9316301a68ffb1",
+            .hash = "nanoattention-0.3.6+1-H38coCiHSAAnXJPk-qv-tytTNWW51xbPH_MAszn6Ml61",
         },
     },
     .paths = .{ "build.zig", "build.zig.zon", "src", "assets", "tools", "README.md", "LICENSE" },

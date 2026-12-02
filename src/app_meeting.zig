@@ -10,6 +10,9 @@
 //! A sample meeting (meeting_sample.zig) is the same meeting with its two
 //! streams played from tracks the Mac's voices spoke, not heard: for
 //! seeing the page at work with no call to hand.
+//!
+//! With its switch on and its model here, the other side's pieces go by
+//! way of the teller (meeting_voices.zig), which says whose voice each is.
 const std = @import("std");
 const log = @import("log.zig");
 const nanoui = @import("nanoui");
@@ -17,6 +20,8 @@ const capture = @import("meeting_audio_mac.zig");
 const audio = @import("audio_mac.zig");
 const sample_call = @import("meeting_sample.zig");
 const meeting = @import("meeting.zig");
+const voices = @import("meeting_voices.zig");
+const models = @import("models.zig");
 const engine_mod = @import("engine.zig");
 const mcp = @import("mcp.zig");
 const Live = @import("app.zig").Live;
@@ -29,6 +34,8 @@ pub const Meetings = struct {
     store: meeting.Store = undefined,
     /// The meeting being recorded, or stopped and still being written.
     session: ?meeting.Session = null,
+    /// Tells the other side's voices apart, on a thread of its own.
+    teller: voices.Teller = undefined,
     mic: capture.Microphone = .{},
     system: capture.SystemAudio = .{},
     /// When the recording began, on the clock that only goes forward.
@@ -53,6 +60,8 @@ pub fn init(l: *Live, data_dir: []const u8) !void {
     m.sample_kept = try std.fs.path.join(l.gpa, &.{ data_dir, "sample-call.pcm" });
     m.mic.gpa = l.gpa;
     m.system.gpa = l.gpa;
+    m.teller = .{ .gpa = l.gpa, .io = l.io, .notify = .{ .ctx = l, .func = tellerWoke } };
+    try m.teller.start();
     m.store.recover();
     l.state.meetings.store = &m.store;
     l.state.meetings.levels = .{ &m.mic.level, &m.system.level };
@@ -68,6 +77,7 @@ pub fn deinit(l: *Live) void {
     if (m.sample) |*t| t.deinit();
     m.mic.deinit();
     m.system.deinit();
+    m.teller.stop();
     if (m.session) |*s| {
         if (!s.ended) s.end(seconds(l), elapsed(l));
         s.deinit();
@@ -97,6 +107,44 @@ pub fn wrote(l: *Live, r: engine_mod.Result) bool {
         report(l, true);
     }
     return true;
+}
+
+/// The voice model follows its switch, as the clean-up model does: loaded
+/// while meetings and the switch are on and the model is here.
+pub fn telling(l: *Live) void {
+    const m = &l.meetings;
+    if (l.app.flags.hidden) return;
+    const id = models.catalog[models.voices].id;
+    const want = l.settings.meetings and l.settings.speakers and l.library.installed(id);
+    const status = m.teller.status.load(.acquire);
+    if (want and (status == .empty or status == .failed)) {
+        const path = l.library.path(l.gpa, id) catch return;
+        defer l.gpa.free(path);
+        m.teller.load(path);
+    } else if (!want) m.teller.unload();
+}
+
+/// A meeting that begins: no voice is known yet.
+fn listenForVoices(l: *Live) void {
+    const m = &l.meetings;
+    if (!l.settings.speakers or !m.teller.ready()) return;
+    m.teller.forget();
+    m.session.?.teller = &m.teller;
+}
+
+/// From the teller's thread: hop to the main one.
+fn tellerWoke(ctx: *anyopaque) void {
+    _ = nanoui.App.onMain(ctx, toldC);
+}
+
+fn toldC(ctx: ?*anyopaque) callconv(.c) void {
+    const l: *Live = @ptrCast(@alignCast(ctx.?));
+    const m = &l.meetings;
+    while (m.teller.take()) |a| {
+        defer a.deinit(l.gpa);
+        if (m.session) |*s| _ = s.told(a);
+    }
+    settle(l);
 }
 
 /// The page's other button: a sample call, spoken by the Mac's voices and
@@ -151,6 +199,7 @@ fn spokenC(ctx: ?*anyopaque) callconv(.c) void {
         tracks.deinit();
         return warn(l, "Couldn't start the meeting", "Its folder could not be made.");
     };
+    listenForVoices(l);
     m.sample = tracks;
     m.sample_at = 0;
     m.mic.heard.store(false, .release);
@@ -210,7 +259,8 @@ fn start(l: *Live) void {
         return warn(l, "Couldn't record", "Neither the microphone nor the Mac's sound could be opened.");
     }
     l.refreshPermissions();
-    log.line("meeting {s} started: microphone {}, the Mac's sound {} (taps on this macOS {})", .{ m.session.?.manifest.id, mic, system, !unsupported });
+    listenForVoices(l);
+    log.line("meeting {s} started: microphone {}, the Mac's sound {} (taps on this macOS {}), voices told apart {}", .{ m.session.?.manifest.id, mic, system, !unsupported, m.session.?.teller != null });
     if (!system)
         warn(l, "Only your side is recorded", if (unsupported) "Recording what the Mac plays needs macOS 14.2 or later." else "What the Mac plays could not be recorded. Allow nanowhisper under Screen & System Audio Recording in System Settings.")
     else if (!mic or l.state.microphone == .denied)

@@ -26,13 +26,14 @@ pub fn build(b: *std.Build) void {
     const engines = b.dependency("nanoattention", .{ .target = target, .optimize = .ReleaseFast });
     const parakeet = engines.module("parakeet");
     const nano = engines.module("nano");
+    const voice = engines.module("voice");
 
     const exe = b.addExecutable(.{ .name = "nanowhisper", .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet }, .{ .name = "nano", .module = nano } },
+        .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet }, .{ .name = "nano", .module = nano }, .{ .name = "voice", .module = voice } },
     }) });
     exe.root_module.addOptions("build_options", opts);
     // The Dock's icon for a run from this folder; the bundle has its own.
@@ -64,7 +65,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet }, .{ .name = "nano", .module = nano } },
+            .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet }, .{ .name = "nano", .module = nano }, .{ .name = "voice", .module = voice } },
         }),
         .filters = filters,
     });

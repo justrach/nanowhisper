@@ -4,12 +4,14 @@
 //! for transcribe.cpp, checked against its known SHA-256, and re-containered
 //! by nanoattention's converter into the form its kernels map; or it is any
 //! such folder the user points at. The clean-up model's files are fetched
-//! as they are published, each checked the same way. After the downloads
-//! nothing leaves this Mac.
+//! as they are published, each checked the same way; the voice model's
+//! one file is re-containered as the speech model's is. After the
+//! downloads nothing leaves this Mac.
 const std = @import("std");
 const asr = @import("parakeet");
+const voice = @import("voice");
 
-pub const Kind = enum { speech, cleanup };
+pub const Kind = enum { speech, cleanup, voices };
 
 /// One of a model's published files, and its SHA-256.
 pub const File = struct { name: []const u8, sha256: []const u8 };
@@ -22,8 +24,9 @@ pub const Model = struct {
     about: []const u8,
     /// The download's size in megabytes, about.
     mb: u32,
-    /// The published GGUF, pinned to a revision, and its SHA-256; or, with
-    /// `files`, the folder they are published in (ending in a slash).
+    /// The one published file (a GGUF for speech, an ONNX file for voices),
+    /// pinned, and its SHA-256; or, with `files`, the folder they are
+    /// published in (ending in a slash).
     url: []const u8,
     sha256: []const u8 = "",
     files: []const File = &.{},
@@ -51,11 +54,21 @@ pub const catalog = [_]Model{
             .{ .name = "model.safetensors", .sha256 = "1be5bf672013cd91aa62148f77c5eea8d2784a95845d5fe826e08c7b84823815" },
         },
     },
+    .{
+        .kind = .voices,
+        .id = "campplus-voices",
+        .title = "CAM++ voices",
+        .about = "Tells the people on the other side of a meeting apart by their voices. From 3D-Speaker (Alibaba DAMO Academy), Apache-2.0.",
+        .mb = 27,
+        .url = "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/3dspeaker_speech_campplus_sv_zh_en_16k-common_advanced.onnx",
+        .sha256 = "53cab20ba8f2eb2f6e2d89ecc18e88ef3222169b61b4419cbc13666744a4574b",
+    },
 };
 
-/// The speech model offered first, and the clean-up model.
+/// The speech model offered first, the clean-up model, and the voice model.
 pub const recommended = 0;
 pub const cleanup = 1;
+pub const voices = 2;
 
 pub fn find(id: []const u8) ?usize {
     for (catalog, 0..) |m, i| if (std.mem.eql(u8, m.id, id)) return i;
@@ -150,7 +163,7 @@ pub const Library = struct {
         var buf: [std.fs.max_path_bytes]u8 = undefined;
         var have: u64 = 0;
         if (m.files.len == 0) {
-            const part = std.fmt.bufPrint(&buf, "{s}/{s}.gguf.part", .{ l.dir, m.id }) catch return 0;
+            const part = std.fmt.bufPrint(&buf, "{s}/{s}.part", .{ l.dir, m.id }) catch return 0;
             have = (std.Io.Dir.cwd().statFile(l.io, part, .{}) catch return 0).size;
         } else for (m.files) |f| {
             // Whole, or still arriving.
@@ -200,11 +213,11 @@ pub const Library = struct {
         errdefer std.Io.Dir.cwd().deleteTree(l.io, staging) catch {};
 
         if (m.files.len == 0) {
-            const part = try std.fmt.allocPrint(l.gpa, "{s}.gguf.part", .{final});
+            const part = try std.fmt.allocPrint(l.gpa, "{s}.part", .{final});
             defer l.gpa.free(part);
             defer std.Io.Dir.deleteFileAbsolute(l.io, part) catch {};
             if (!try l.fetchFile(m.url, part, m.sha256)) return false;
-            try asr.convert(l.gpa, l.io, part, staging);
+            if (m.kind == .voices) try voice.convert(l.gpa, l.io, part, staging) else try asr.convert(l.gpa, l.io, part, staging);
         } else {
             try std.Io.Dir.cwd().createDirPath(l.io, staging);
             for (m.files) |f| {

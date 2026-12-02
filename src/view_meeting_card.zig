@@ -322,9 +322,9 @@ fn turn(c: *ui.Context, k: Roles, t: Turn, last: bool, shown: f32) void {
     {
         const head = ui.div(c).row().wFull().itemsCenter();
         defer head.end();
-        ui.text(c, t.speaker.label(), .{ .size = 12, .weight = .medium, .color = if (t.speaker == .you) k.you_text else th.muted });
-        ui.spacer(c);
         var buf: [16]u8 = undefined;
+        ui.text(c, c.print("{s}", .{t.name(&buf)}), .{ .size = 12, .weight = .medium, .color = if (t.speaker == .you) k.you_text else th.muted });
+        ui.spacer(c);
         ui.text(c, c.print("{s}", .{store_mod.clock(&buf, t.start_ms)}), .{ .size = 11, .color = th.muted, .mono = true, .tabular = true });
     }
     ui.text(c, t.text, .{ .size = 13, .wrap = true, .leading = 1.4 });

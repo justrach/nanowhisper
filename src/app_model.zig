@@ -59,6 +59,7 @@ fn downloadedC(ctx: ?*anyopaque) callconv(.c) void {
             load(l);
         }
         tidying(l);
+        @import("app_meeting.zig").telling(l);
     }
     l.sync();
 }

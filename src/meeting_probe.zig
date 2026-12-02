@@ -7,12 +7,14 @@
 //! `nanowhisper meetings replay MIC.wav SYSTEM.wav`: two such files run
 //! through a meeting as if they were being heard, with the real model, and
 //! the turns printed. The same cutting, the same telling of your voice
-//! from theirs; nothing is kept.
+//! from theirs, and (when the voice model is here, or NANOWHISPER_VOICES
+//! names its folder) of their voices from one another; nothing is kept.
 const std = @import("std");
 const asr = @import("parakeet");
 const capture = @import("meeting_audio_mac.zig");
 const engine_mod = @import("engine.zig");
 const meeting = @import("meeting.zig");
+const voices = @import("meeting_voices.zig");
 const Parakeet = @import("parakeet.zig").Parakeet;
 
 extern "c" fn usleep(usec: c_uint) c_int;
@@ -109,14 +111,14 @@ const Woken = struct {
     }
 };
 
-pub fn replay(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_path: []const u8, model: []const u8) u8 {
-    return replayed(gpa, io, mic_path, system_path, model) catch |e| {
+pub fn replay(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_path: []const u8, model: []const u8, voice_model: ?[]const u8) u8 {
+    return replayed(gpa, io, mic_path, system_path, model, voice_model) catch |e| {
         std.debug.print("nanowhisper: replay failed: {s}\n", .{@errorName(e)});
         return 1;
     };
 }
 
-fn replayed(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_path: []const u8, model: []const u8) !u8 {
+fn replayed(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_path: []const u8, model: []const u8, voice_model: ?[]const u8) !u8 {
     var arena: std.heap.ArenaAllocator = .init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -137,10 +139,20 @@ fn replayed(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_pat
     e.load(model);
     woken.sem.waitUncancelable(io);
     if (e.status.load(.acquire) != .ready) return error.ModelNotLoaded;
+    var teller: voices.Teller = .{ .gpa = gpa, .io = io, .notify = .{ .ctx = &woken, .func = Woken.wake } };
+    try teller.start();
+    defer teller.stop();
+    if (voice_model) |folder| {
+        teller.load(folder);
+        woken.sem.waitUncancelable(io);
+        if (!teller.ready()) return error.VoiceModelNotLoaded;
+    }
 
     meeting.trace = true;
+    voices.trace = true;
     var s = try meeting.Session.begin(gpa, &store, &e, 0, "Replay");
     defer s.deinit();
+    s.teller = &teller;
     const n = @max(sides[0].len, sides[1].len);
     const step = asr.sample_rate / 4;
     var at: usize = 0;
@@ -148,6 +160,10 @@ fn replayed(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_pat
         const upto = @min(n, at + step);
         for (sides, [_]meeting.Speaker{ .you, .them }) |side, who| {
             if (at < side.len) s.feed(who, side[at..@min(upto, side.len)], upto * 1000 / asr.sample_rate);
+        }
+        while (teller.take()) |t| {
+            defer t.deinit(gpa);
+            _ = s.told(t);
         }
         while (e.take()) |r| {
             defer gpa.free(r.text);
@@ -157,6 +173,10 @@ fn replayed(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_pat
     s.end(0, n * 1000 / asr.sample_rate);
     while (!s.finished()) {
         woken.sem.waitUncancelable(io);
+        while (teller.take()) |t| {
+            defer t.deinit(gpa);
+            _ = s.told(t);
+        }
         while (e.take()) |r| {
             defer gpa.free(r.text);
             _ = s.wrote(r);
@@ -171,7 +191,8 @@ fn replayed(gpa: std.mem.Allocator, io: std.Io, mic_path: []const u8, system_pat
     var buf: [4096]u8 = undefined;
     var stdout = std.Io.File.stdout().writerStreaming(io, &buf);
     const o = &stdout.interface;
-    for (turns) |t| try o.print("[{d:>5.1}-{d:>5.1}] {s}: {s}\n", .{ @as(f64, @floatFromInt(t.start_ms)) / 1000, @as(f64, @floatFromInt(t.end_ms)) / 1000, if (t.speaker == .you) "You " else "Them", t.text });
+    var who: [16]u8 = undefined;
+    for (turns) |t| try o.print("[{d:>5.1}-{d:>5.1}] {s}: {s}\n", .{ @as(f64, @floatFromInt(t.start_ms)) / 1000, @as(f64, @floatFromInt(t.end_ms)) / 1000, t.name(&who), t.text });
     try o.print("{d} turn(s); {d} piece(s) of the microphone were the other side alone\n", .{ turns.len, s.echoes });
     try o.flush();
     return 0;
