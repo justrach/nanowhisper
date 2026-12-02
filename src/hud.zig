@@ -4,14 +4,17 @@
 //! fall), shaped into a wave that is tallest in the middle and never quite
 //! still. While the words are written the bars settle into a ripple that
 //! travels along them. Each bar eases to where it is going, so one state
-//! flows into the next. A word or two says what went wrong.
+//! flows into the next. A word or two says what went wrong. A take held
+//! a long while is offered hands-free (Shift, with the key still down), and
+//! a hands-free one says how it ends.
 //! It never takes the keys or a click: the app dictated into keeps both.
 const std = @import("std");
 const nanoui = @import("nanoui");
 const ui = nanoui.ui;
 const audio = @import("audio_mac.zig");
+const dictation = @import("dictation.zig");
 
-pub const width = 220;
+pub const width = 400;
 pub const height = 64;
 
 pub const Show = enum { hidden, listening, writing, note };
@@ -36,6 +39,10 @@ pub const Hud = struct {
     bad: bool = false,
     /// The meter's readings while listening; null draws a resting wave (tests).
     recorder: ?*audio.Recorder = null,
+    /// The key's machine: whether the take is held or hands-free.
+    machine: ?*const dictation.Machine = null,
+    /// Shift can lock a held take (the key is a modifier watched alone).
+    gesture: bool = false,
 
     // What is drawn, eased toward what is wanted, frame by frame.
     /// The voice's loudness, 0 to 1.
@@ -46,6 +53,11 @@ pub const Hud = struct {
     /// Blue while writing, pearl while listening: 0 to 1.
     cool: f32 = 0,
     shown: Show = .hidden,
+    /// How long this take has been listened to, in seconds.
+    held: f32 = 0,
+    /// The words beside the wave: 0 gone, 1 there.
+    hint: f32 = 0,
+    hint_words: []const u8 = "",
 
     pub fn view(h: *Hud, c: *ui.Context) void {
         const root = ui.div(c).column().sizeFull().center();
@@ -56,10 +68,14 @@ pub const Hud = struct {
             h.level = 0;
             h.bars = @splat(0);
             h.shown = .hidden;
+            h.held = 0;
+            h.hint = 0;
             return;
         }
         if (h.shown == .hidden) h.cool = if (h.show == .writing) 1 else 0;
+        if (h.show == .listening and h.shown != .listening) h.held = 0;
         h.shown = h.show;
+        h.held += c.dt;
         const dt = @min(c.dt, 0.05);
         h.appear = ease(h.appear, 1, 14, dt);
         h.cool = ease(h.cool, if (h.show == .writing) 1 else 0, 9, dt);
@@ -72,6 +88,7 @@ pub const Hud = struct {
             .listening => blk: {
                 dot(c, coral, 0.55 + 0.45 * @sin(@as(f32, @floatCast(c.time)) * 4.2));
                 h.wave(c, dt);
+                h.hands(c, dt);
                 break :blk true;
             },
             .writing => blk: {
@@ -86,6 +103,22 @@ pub const Hud = struct {
         };
         // A take is on: the wave runs by itself. A note only eases in.
         if (moving or h.appear < 0.995) c.animationFrame();
+    }
+
+    /// Beside the wave while listening: the offer to go hands-free once a take
+    /// has been held a long while, and how a hands-free take ends.
+    fn hands(h: *Hud, c: *ui.Context, dt: f32) void {
+        const m = h.machine orelse return;
+        const words: []const u8 = if (m.locked)
+            "Hands-free \u{00B7} press again to finish"
+        else if (h.gesture and m.offers(m.began_ms + @as(i64, @intFromFloat(h.held * 1000))))
+            "Tap \u{21E7} to go hands-free"
+        else
+            "";
+        if (words.len != 0) h.hint_words = words;
+        h.hint = ease(h.hint, if (words.len != 0) 1 else 0, 10, dt);
+        if (h.hint < 0.02) return;
+        ui.text(c, h.hint_words, .{ .size = 12, .weight = .medium, .color = pearl.alpha(h.hint) });
     }
 
     /// The bars: each eased toward its height in the wave of the moment.

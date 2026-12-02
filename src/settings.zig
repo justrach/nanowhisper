@@ -63,7 +63,7 @@ pub const Settings = struct {
     mode: Mode = .hold_or_double,
     /// An index into `languages`.
     language: usize = 0,
-    hud: Hud = .top,
+    hud: Hud = .bottom,
     retention: Retention = .week,
     sounds: bool = true,
     /// The clipboard as it was comes back after a paste.
@@ -75,6 +75,8 @@ pub const Settings = struct {
     /// Output steps: everything lowered; the last full stop left off.
     lowercase: bool = false,
     no_final_period: bool = false,
+    /// The clean-up model tidies each dictation before it is pasted.
+    cleanup: bool = false,
     /// A dictation right after another reads on from it.
     join: bool = true,
     dock_icon: bool = true,
@@ -104,10 +106,11 @@ pub const Settings = struct {
         s.mic_ready = s.flag("mic_ready") orelse true;
         s.lowercase = s.flag("lowercase") orelse false;
         s.no_final_period = s.flag("no_final_period") orelse false;
+        s.cleanup = s.flag("cleanup") orelse false;
         s.join = s.flag("join") orelse true;
         s.dock_icon = s.flag("dock_icon") orelse true;
         s.meetings = s.flag("meetings") orelse false;
-        s.hud = s.choice(Hud, "hud") orelse .top;
+        s.hud = s.choice(Hud, "hud") orelse .bottom;
         s.retention = s.choice(Retention, "retention") orelse .week;
         if (s.text("language")) |v| {
             defer gpa.free(v);

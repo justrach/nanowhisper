@@ -16,6 +16,26 @@ pub fn load(l: *Live) void {
     l.sync();
 }
 
+/// The clean-up model follows its switch: loaded while it is on (and the
+/// model is here), freed while it is off; it holds a gigabyte.
+pub fn tidying(l: *Live) void {
+    if (l.app.flags.hidden and !l.smoke) return;
+    const id = models.catalog[models.cleanup].id;
+    const want = l.settings.cleanup and l.library.installed(id);
+    const status = l.cleaner.status.load(.acquire);
+    if (want and (status == .empty or status == .failed)) {
+        const path = l.library.path(l.gpa, id) catch return;
+        defer l.gpa.free(path);
+        l.cleaner.load(path);
+    } else if (!want and status != .empty) return l.cleaner.unload();
+    // The pattern, and the user's own words, read ahead of the first dictation.
+    if (want) {
+        const glossary = @import("cleanup.zig").glossaryOf(l.gpa, l.settings.replacements) catch return;
+        defer l.gpa.free(glossary);
+        l.cleaner.warm(glossary);
+    }
+}
+
 /// The model in use, as History names it: the catalog's title, or the
 /// folder chosen by hand.
 pub fn name(l: *Live) []const u8 {
@@ -33,11 +53,12 @@ fn downloadedC(ctx: ?*anyopaque) callconv(.c) void {
     if (l.library.phase.load(.acquire) == .done) {
         const m = models.catalog[l.library.downloading];
         l.state.toaster.push(.{ .status = .success, .title = "Model ready", .message = m.title, .duration = 3 });
-        // The first one here is the one used.
-        if (!l.state.hasModel()) {
+        // The first speech model here is the one used; the clean-up model, if its switch is on.
+        if (m.kind == .speech and !l.state.hasModel()) {
             l.settings.setModel(m.id);
             load(l);
         }
+        tidying(l);
     }
     l.sync();
 }

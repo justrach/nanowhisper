@@ -209,6 +209,16 @@ pub const SystemAudio = struct {
     heard: std.atomic.Value(bool) = .init(false),
     /// How loud the last buffer was, 0 to 1 (`audio.loudness`): for a meter.
     level: std.atomic.Value(f32) = .init(0),
+    /// What the tap says it delivers, what the device it is read through says
+    /// its rate is, and what actually arrived (`meetings probe`).
+    rate: f64 = 0,
+    device_rate: f64 = 0,
+    frames_seen: u64 = 0,
+    frames_dropped: u64 = 0,
+    calls: u64 = 0,
+    first_buffers: u32 = 0,
+    first_channels: [4]u32 = @splat(0),
+    first_frames: [4]u32 = @splat(0),
 
     /// Whether this macOS has process taps at all.
     pub fn supported() bool {
@@ -279,6 +289,14 @@ pub const SystemAudio = struct {
         s.resampler = try Resampler.init(s.gpa, format.sample_rate);
         s.waiting_len = 0;
         s.channels = @max(1, format.channels_per_frame);
+        s.rate = format.sample_rate;
+        // kAudioDevicePropertyNominalSampleRate.
+        var nominal: f64 = 0;
+        size = @sizeOf(f64);
+        if (AudioObjectGetPropertyData(device, &.{ .selector = fourcc("nsrt") }, 0, null, &size, &nominal) == 0) s.device_rate = nominal;
+        s.frames_seen = 0;
+        s.frames_dropped = 0;
+        s.calls = 0;
         s.heard.store(false, .release);
 
         var proc: ?*anyopaque = null;
@@ -344,7 +362,18 @@ pub const SystemAudio = struct {
         const buffers: [*]const Buffer = @ptrCast(&list.buffers);
         os_unfair_lock_lock(&s.lock);
         defer os_unfair_lock_unlock(&s.lock);
+        if (s.calls == 0) {
+            s.first_buffers = list.count;
+            for (buffers[0..@min(list.count, 4)], 0..) |b, i| {
+                s.first_channels[i] = b.channels;
+                s.first_frames[i] = if (b.channels == 0) 0 else b.byte_size / 4 / b.channels;
+            }
+        }
+        s.calls += 1;
         const mixed = mix(buffers[0..list.count], s.channels, s.waiting[s.waiting_len..]);
+        const offered = if (list.count == 0 or buffers[list.count - 1].channels == 0) 0 else buffers[list.count - 1].byte_size / 4 / buffers[list.count - 1].channels;
+        s.frames_seen += mixed;
+        s.frames_dropped += offered -| mixed;
         const loud = audio.loudness(s.waiting[s.waiting_len..][0..mixed]);
         if (loud > 0) s.heard.store(true, .release);
         s.level.store(loud, .release);

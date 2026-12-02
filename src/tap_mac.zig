@@ -3,7 +3,9 @@
 //! tap watches the modifiers go down and up. Listening needs the
 //! Accessibility permission the paste already asks for; nothing is
 //! swallowed or changed, and the only keys looked at are the ones that tell
-//! a held Option from Option used with another key (⌥←, ⌥-click).
+//! a held Option from Option used with another key (⌥←, ⌥-click). Shift
+//! tapped well into a hold is the one exception: it asks for the take to go
+//! on hands-free.
 //!
 //! `Lone` is the judgment, apart from the tap: fed modifier flags, keys and
 //! clicks, it says when the modifier went down alone, came up, or turned
@@ -20,6 +22,9 @@ const modifiers = flag_shift | flag_control | flag_option | flag_command;
 /// How long after the press another key still makes it a chord in every
 /// case; later, Return alone is let through (to send what was dictated).
 pub const chord_ms = 300;
+/// How long into a hold Shift stops being a chord (⌥⇧- typed slowly) and
+/// asks for hands-free.
+pub const lock_ms = 1000;
 
 pub const Event = enum {
     none,
@@ -29,6 +34,8 @@ pub const Event = enum {
     up,
     /// Another key, modifier or click joined it: not a dictation.
     chord,
+    /// Shift joined a hold that was plainly a dictation: go on hands-free.
+    lock,
 };
 
 pub const Lone = struct {
@@ -58,6 +65,7 @@ pub const Lone = struct {
             l.dirty = mods != 0;
             return .up;
         }
+        if (mods == l.flag | flag_shift and l.flag != flag_shift and now_ms - l.held_since >= lock_ms) return .lock;
         if (mods != l.flag) return l.broken(mods);
         return .none;
     }
@@ -217,4 +225,21 @@ test "Option with another key or modifier is a chord, not a dictation" {
     try expectEqual(Event.none, l.key(36, 1600));
     // Any other key still does.
     try expectEqual(Event.chord, l.key(0, 1700));
+}
+
+test "Shift tapped well into a hold asks for hands-free; early, it is a chord" {
+    var l: Lone = .{};
+    try expectEqual(Event.down, l.flags(flag_option, 0));
+    try expectEqual(Event.lock, l.flags(flag_option | flag_shift, 4000));
+    // Shift comes up, then Option: the hold was never broken.
+    try expectEqual(Event.none, l.flags(flag_option, 4200));
+    try expectEqual(Event.up, l.flags(0, 5000));
+    // Option let go first, Shift still down: nothing counts until both are up.
+    try expectEqual(Event.down, l.flags(flag_option, 6000));
+    try expectEqual(Event.lock, l.flags(flag_option | flag_shift, 8000));
+    try expectEqual(Event.up, l.flags(flag_shift, 8300));
+    try expectEqual(Event.none, l.flags(0, 8400));
+    // ⌥⇧ typed as a pair is a chord, as before.
+    try expectEqual(Event.down, l.flags(flag_option, 9000));
+    try expectEqual(Event.chord, l.flags(flag_option | flag_shift, 9200));
 }

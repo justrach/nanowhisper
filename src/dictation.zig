@@ -1,7 +1,8 @@
 //! What the dictation key does, apart from any microphone or model: a
 //! small machine fed key presses and told what to do next. Held, the key
 //! records until it comes up. Tapped twice quickly, the take locks and
-//! runs hands-free until the next press. In Tap mode every press locks.
+//! runs hands-free until the next press; a held take can be locked part
+//! way through too (`lock`). In Tap mode every press locks.
 const std = @import("std");
 
 pub const Mode = enum {
@@ -41,6 +42,8 @@ pub const Action = enum {
 pub const min_take_ms = 300;
 /// A press this soon after a tap's release makes the pair a double tap.
 pub const double_tap_ms = 300;
+/// Held this long, a take is offered hands-free: a long thought is tiring to hold a key through.
+pub const offer_ms = 10_000;
 
 pub const Machine = struct {
     mode: Mode = .hold_or_double,
@@ -79,6 +82,20 @@ pub const Machine = struct {
             // One take at a time: a press while the last is being written is dropped.
             .transcribing => return .none,
         }
+    }
+
+    /// The held take goes hands-free part way through (Shift tapped with the key
+    /// still down): the key can come up, and the next press ends it. True when
+    /// it did: not in Hold mode, which never runs hands-free.
+    pub fn lock(m: *Machine) bool {
+        if (m.phase != .recording or m.locked or m.mode == .hold) return false;
+        m.locked = true;
+        return true;
+    }
+
+    /// Whether a take held since `began_ms` is worth offering hands-free.
+    pub fn offers(m: *const Machine, now_ms: i64) bool {
+        return m.phase == .recording and !m.locked and m.mode == .hold_or_double and now_ms - m.began_ms >= offer_ms;
     }
 
     /// Escape, or the menu's Cancel.
@@ -184,6 +201,28 @@ test "a double tap locks the take until the next press" {
     try expectEqual(Action.discard, m.key(false, 9100));
     try expectEqual(Action.start, m.key(true, 9900));
     try expectEqual(Action.finish, m.key(false, 11000));
+}
+
+test "a held take locks part way through, and is offered that after a while" {
+    var m: Machine = .{};
+    try expectEqual(false, m.lock());
+    try expectEqual(Action.start, m.key(true, 0));
+    try expectEqual(false, m.offers(9_000));
+    try expectEqual(true, m.offers(10_000));
+    try expectEqual(true, m.lock());
+    // Locked: nothing more to offer, the release means nothing, the next press ends it.
+    try expectEqual(false, m.offers(12_000));
+    try expectEqual(false, m.lock());
+    try expectEqual(Action.none, m.key(false, 12_500));
+    try expectEqual(Phase.recording, m.phase);
+    try expectEqual(Action.finish, m.key(true, 30_000));
+    m.done();
+    // Hold mode never runs hands-free.
+    m.mode = .hold;
+    try expectEqual(Action.start, m.key(true, 40_000));
+    try expectEqual(false, m.offers(60_000));
+    try expectEqual(false, m.lock());
+    try expectEqual(Action.finish, m.key(false, 60_500));
 }
 
 test "tapped: a press starts, the next stops, releases mean nothing" {

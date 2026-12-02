@@ -464,6 +464,29 @@ test "the indicator: a wave while a take is on, still once it only says somethin
     // Without a voice the bars rest low, but not flat.
     try testing.expect(h.bars[9] > 0.01 and h.bars[9] < 0.3);
 
+    // Held a long while, the take is offered hands-free; hands-free, it says how it ends.
+    const dictation = @import("dictation.zig");
+    var m: dictation.Machine = .{};
+    _ = m.key(true, 0);
+    h.machine = &m;
+    h.gesture = true;
+    t.frame();
+    try testing.expect(!t.hasText("Tap \u{21E7} to go hands-free"));
+    t.advance(10);
+    try testing.expect(t.hasText("Tap \u{21E7} to go hands-free"));
+    try testing.expect(m.lock());
+    t.advance(0.5);
+    try testing.expect(t.hasText("Hands-free \u{00B7} press again to finish"));
+    // A key that is not a modifier alone has no Shift to tap: no offer.
+    m = .{};
+    _ = m.key(true, 0);
+    h.gesture = false;
+    h.show = .hidden;
+    t.frame();
+    h.show = .listening;
+    t.advance(11);
+    try testing.expect(!t.hasText("Tap \u{21E7} to go hands-free"));
+
     // Writing: a ripple, in the cooler color.
     h.show = .writing;
     t.advance(0.6);

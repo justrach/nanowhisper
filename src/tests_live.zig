@@ -45,7 +45,7 @@ test "Parakeet loads, transcribes and unloads on the engine's thread" {
     try testing.expect(result.text.len > 0);
 }
 
-test "a recording fed as both sides of a meeting is cut at its pauses and written as turns" {
+test "a recording as the other side of a meeting, heard by the microphone too, then said by you: each written once, as whose it was" {
     const model = std.c.getenv("NANOWHISPER_TEST_MODEL") orelse return error.SkipZigTest;
     const clip = std.c.getenv("NANOWHISPER_TEST_WAV") orelse return error.SkipZigTest;
     const meeting = @import("meeting.zig");
@@ -87,23 +87,43 @@ test "a recording fed as both sides of a meeting is cut at its pauses and writte
     woken.sem.waitUncancelable(testing.io);
     try testing.expectEqual(engine_mod.Status.ready, e.status.load(.acquire));
 
-    // As the app feeds them: a quarter of a second at a time.
+    // The other side says the clip; the microphone hears it out of the
+    // speakers (a tenth of a second later, a third as loud, over a faint
+    // room); then you say the same clip yourself. As the app feeds them: a
+    // quarter of a second at a time.
     var s = try meeting.Session.begin(gpa, &store, &e, 1_796_000_000, "Live");
     defer s.deinit();
-    const length = samples.len * 1000 / asr.sample_rate;
+    const gap = asr.sample_rate;
+    const total = samples.len * 2 + gap;
+    const mic = try gpa.alloc(f32, total);
+    defer gpa.free(mic);
+    const sys = try gpa.alloc(f32, total);
+    defer gpa.free(sys);
+    for (mic, sys, 0..) |*x, *y, i| {
+        y.* = if (i < played.items.len) played.items[i] else 0;
+        const echo_at = i -% asr.sample_rate / 10;
+        x.* = (if (i % 2 == 0) @as(f32, 0.0005) else -0.0005) + (if (echo_at < played.items.len) played.items[echo_at] / 3 else 0);
+        if (i >= samples.len + gap) x.* += samples[i - samples.len - gap];
+    }
+    const length = total * 1000 / asr.sample_rate;
     var at: usize = 0;
-    while (at < samples.len) {
-        const n = @min(asr.sample_rate / 4, samples.len - at);
+    while (at < total) {
+        const n = @min(asr.sample_rate / 4, total - at);
         at += n;
-        s.feed(.you, samples[at - n ..][0..n], at * 1000 / asr.sample_rate);
-        s.feed(.them, played.items[@min(at - n, played.items.len)..@min(at, played.items.len)], at * 1000 / asr.sample_rate);
+        s.feed(.you, mic[at - n ..][0..n], at * 1000 / asr.sample_rate);
+        s.feed(.them, sys[at - n ..][0..n], at * 1000 / asr.sample_rate);
+        while (e.take()) |r| {
+            defer gpa.free(r.text);
+            try testing.expect(!r.failed and s.wrote(r));
+        }
     }
     s.end(1_796_000_000, length);
     while (!s.finished()) {
         woken.sem.waitUncancelable(testing.io);
-        const r = e.take().?;
-        defer gpa.free(r.text);
-        try testing.expect(!r.failed and s.wrote(r));
+        while (e.take()) |r| {
+            defer gpa.free(r.text);
+            try testing.expect(!r.failed and s.wrote(r));
+        }
     }
 
     var arena: std.heap.ArenaAllocator = .init(gpa);
@@ -111,19 +131,20 @@ test "a recording fed as both sides of a meeting is cut at its pauses and writte
     const turns = try store.turns(arena.allocator(), s.manifest.id);
     var sides: [2]std.ArrayList(u8) = .{ .empty, .empty };
     defer for (&sides) |*side| side.deinit(gpa);
-    var last: [2]u64 = .{ 0, 0 };
+    const said_at = (samples.len + gap) * 1000 / asr.sample_rate;
     for (turns) |t| {
         const side = @backingInt(t.speaker);
         try testing.expect(t.text.len > 0);
-        try testing.expect(t.start_ms < t.end_ms and t.end_ms <= length and t.start_ms >= last[side]);
-        last[side] = t.end_ms;
-        try sides[side].print(gpa, "{s}[{d}-{d}] {s}", .{ if (sides[side].items.len > 0) " " else "", t.start_ms / 100, t.end_ms / 100, t.text });
+        try testing.expect(t.start_ms < t.end_ms and t.end_ms <= length);
+        // Theirs while they spoke; yours only once you did: their voice in the room was never written as you.
+        if (t.speaker == .you) try testing.expect(t.start_ms + 500 >= said_at) else try testing.expect(t.end_ms <= said_at);
+        try sides[side].print(gpa, "{s}[{d}-{d}] {s}", .{ if (sides[side].items.len > 0) " " else "", (if (t.speaker == .you) t.start_ms - @min(t.start_ms, said_at) else t.start_ms) / 100, (if (t.speaker == .you) t.end_ms - @min(t.end_ms, said_at) else t.end_ms) / 100, t.text });
     }
-    // Both sides heard the same words at the same times.
-    try testing.expect(sides[0].items.len > 0);
-    try testing.expectEqualStrings(sides[0].items, sides[1].items);
+    try testing.expect(sides[0].items.len > 0 and sides[1].items.len > 0);
+    try testing.expect(s.echoes > 0);
+    if (std.c.getenv("NANOWHISPER_TEST_SHOW") != null) std.debug.print("you:  {s}\nthem: {s}\n", .{ sides[0].items, sides[1].items });
     // NANOWHISPER_TEST_TURNS: the turns expected, as "[start-end] words" in tenths of a second.
-    if (std.c.getenv("NANOWHISPER_TEST_TURNS")) |want| try testing.expectEqualStrings(std.mem.span(want), sides[0].items);
+    if (std.c.getenv("NANOWHISPER_TEST_TURNS")) |want| try testing.expectEqualStrings(std.mem.span(want), sides[1].items);
 }
 
 test "the sample call is spoken, played into a meeting, and written as its six lines" {

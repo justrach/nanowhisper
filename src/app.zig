@@ -27,6 +27,8 @@ const tap_mod = @import("tap_mac.zig");
 const model_side = @import("app_model.zig");
 const meeting_side = @import("app_meeting.zig");
 const log = @import("log.zig");
+const out = @import("app_deliver.zig");
+const cleanup = @import("cleanup.zig");
 const Choice = @import("shortcut.zig").Choice;
 
 /// A take is announced (its sound, the indicator, Escape taken) only once
@@ -76,6 +78,9 @@ pub const Live = struct {
     last_text: []u8 = &.{},
     /// What was on the clipboard before a paste, to give back. Owned.
     held_clipboard: ?[]u8 = null,
+    /// The clean-up model, and the words it is being asked about.
+    cleaner: cleanup.Cleaner = undefined,
+    waiting: ?out.Waiting = null,
     clipboard_count: isize = 0,
     /// Each change of the indicator takes a number: a timer set to hide
     /// an earlier one finds a later one showing and leaves it.
@@ -113,6 +118,7 @@ pub const Live = struct {
         defer gpa.free(history_path);
         l.history = History.open(gpa, app.io, history_path, l.now(), l.settings.retention.seconds());
         l.engine = .{ .gpa = gpa, .io = app.io, .backend = l.parakeet.backend(), .notify = .{ .ctx = l, .func = engineWoke } };
+        l.cleaner = .{ .gpa = gpa, .io = app.io, .notify = .{ .ctx = l, .func = out.cleanerWoke } };
         l.state = view.State.init(gpa, &l.settings, &l.history, &l.library);
         l.state.host = .{ .ctx = l, .func = hostDo };
         l.state.version = version;
@@ -121,12 +127,14 @@ pub const Live = struct {
         l.mic.gpa = gpa;
         l.mic.wake = .{ .ctx = l, .func = meterMoved };
         l.hud.recorder = &l.mic;
+        l.hud.machine = &l.machine;
         l.machine.mode = l.settings.mode;
         // The catalog's model, if it is already here and none was chosen.
         if (l.settings.model.len == 0 and l.library.installed(models.catalog[models.recommended].id))
             l.settings.setModel(models.catalog[models.recommended].id);
         try meeting_side.init(l, data_dir);
         try l.engine.start();
+        try l.cleaner.start();
     }
 
     pub fn deinit(l: *Live) void {
@@ -136,6 +144,11 @@ pub const Live = struct {
         l.mic.deinit();
         meeting_side.deinit(l);
         l.engine.stop();
+        l.cleaner.stop();
+        if (l.waiting) |w| {
+            l.gpa.free(w.tidy);
+            l.gpa.free(w.words);
+        }
         l.library.deinit();
         l.state.deinit();
         l.history.deinit();
@@ -172,15 +185,16 @@ pub const Live = struct {
         l.mic.setWarm(l.settings.mic_ready and l.state.microphone == .granted);
         system.setDockIcon(l.app, l.settings.dock_icon);
         l.state.login = system.opensAtLogin();
+        model_side.tidying(l);
     }
 
     // ----- time -----
 
-    fn now(l: *Live) i64 {
+    pub fn now(l: *Live) i64 {
         return std.Io.Clock.real.now(l.io).toSeconds();
     }
 
-    fn nowMs(l: *Live) i64 {
+    pub fn nowMs(l: *Live) i64 {
         return std.Io.Clock.awake.now(l.io).toMilliseconds();
     }
 
@@ -197,6 +211,7 @@ pub const Live = struct {
         var key = l.settings.shortcut;
         l.state.shortcut_fallback = key.alone() and !tapping;
         log.line("keys: {f}, tap {}", .{ key, tapping });
+        l.hud.gesture = tapping and key.alone();
         if (key.alone()) {
             if (tapping) return hotkey.unregister(.dictate);
             key = Choice.fallback;
@@ -221,6 +236,7 @@ pub const Live = struct {
             // Option on its way to another key: not a take. A locked,
             // hands-free take is typed alongside and stays.
             .chord => if (l.machine.phase == .recording and !l.machine.locked) l.act(l.machine.cancel()),
+            .lock => if (l.machine.lock()) log.line("take {d} goes hands-free (shift)", .{l.take}),
         }
     }
 
@@ -240,7 +256,7 @@ pub const Live = struct {
                 l.from_button = false;
                 l.act(l.machine.key(down, l.nowMs()));
             },
-            .paste_last => if (down) l.pasteLast(),
+            .paste_last => if (down) out.pasteLast(l),
             .cancel => if (down) l.act(l.machine.cancel()),
         }
     }
@@ -352,85 +368,9 @@ pub const Live = struct {
             if (meeting_side.wrote(l, r)) continue;
             l.machine.done();
             log.line("take {d} written: {d} characters, failed {}", .{ r.id, r.text.len, r.failed });
-            if (r.failed) l.note("Couldn't write that", true) else l.deliver(r.text);
+            if (r.failed) l.note("Couldn't write that", true) else out.deliver(l, r.text);
         }
         l.sync();
-    }
-
-    /// The model's words, tidied, put where the cursor is, and kept.
-    fn deliver(l: *Live, raw: []const u8) void {
-        const tidy = text.tidy(l.gpa, raw) catch return l.hideHud();
-        defer l.gpa.free(tidy);
-        const list = text.parseReplacements(l.gpa, l.settings.replacements) catch &.{};
-        defer l.gpa.free(list);
-        const words = text.replace(l.gpa, tidy, list) catch return l.hideHud();
-        defer l.gpa.free(words);
-        if (words.len == 0) return l.hideHud();
-        // The output steps: after the replacements.
-        if (l.settings.lowercase) text.lowercase(words);
-        const said = if (l.settings.no_final_period) text.withoutFinalPeriod(words) else words;
-        if (said.len == 0) return l.hideHud();
-
-        // Right after another dictation, with nothing typed since: it reads on.
-        const follows = l.settings.join and l.untouched and l.tap.running() and !l.from_button and l.last_text.len > 0;
-        const out = if (follows) text.joined(l.gpa, l.last_text, said) catch return l.hideHud() else l.gpa.dupe(u8, said) catch return l.hideHud();
-        defer l.gpa.free(out);
-        const pasted = l.paste(out, !l.from_button);
-        log.line("paste: pressed {}, joined {}", .{ pasted, follows });
-        if (pasted) {
-            l.untouched = true;
-            l.pasted_ms = l.nowMs();
-        }
-        l.keepLast(said);
-        const ms: u32 = @intCast(std.math.clamp(l.nowMs() - l.released_ms, 0, std.math.maxInt(u32)));
-        l.history.add(.{
-            .text = said,
-            .raw = if (std.mem.eql(u8, tidy, said)) "" else tidy,
-            .seconds = l.take_seconds,
-            .ms = ms,
-            .model = model_side.name(l),
-        }, l.now(), l.settings.retention.seconds());
-        if (pasted) l.hideHud() else l.note("Copied: ⌘V to paste", false);
-    }
-
-    fn keepLast(l: *Live, words: []const u8) void {
-        const copy = l.gpa.dupe(u8, words) catch return;
-        l.gpa.free(l.last_text);
-        l.last_text = copy;
-    }
-
-    // ----- paste -----
-
-    /// Puts `words` on the clipboard and, when allowed and wanted, presses
-    /// ⌘V. True when they were pasted, false when they only wait there.
-    fn paste(l: *Live, words: []const u8, press: bool) bool {
-        const can_press = press and system.accessibility();
-        if (can_press and l.settings.restore_clipboard and l.held_clipboard == null)
-            l.held_clipboard = nanoui.clipboard.readText(l.gpa) catch null;
-        if (l.smoke) return false;
-        nanoui.clipboard.writeText(words);
-        l.clipboard_count = nanoui.clipboard.changeCount();
-        if (!can_press) return false;
-        system.pressPaste();
-        // Long enough for the app to have read it; then the old clipboard.
-        if (l.held_clipboard != null) nanoui.App.after(500, l, restoreC);
-        return true;
-    }
-
-    fn restoreC(ctx: ?*anyopaque) callconv(.c) void {
-        const l: *Live = @ptrCast(@alignCast(ctx.?));
-        const held = l.held_clipboard orelse return;
-        l.held_clipboard = null;
-        defer l.gpa.free(held);
-        // Something else was copied meanwhile: that is the clipboard now.
-        if (nanoui.clipboard.changeCount() != l.clipboard_count) return;
-        nanoui.clipboard.writeText(held);
-    }
-
-    fn pasteLast(l: *Live) void {
-        const words = if (l.history.last()) |e| e.text else l.last_text;
-        if (words.len == 0) return nanoui.shell.beep();
-        if (!l.paste(words, true)) l.note("Copied: ⌘V to paste", false);
     }
 
     // ----- what the view asks -----
@@ -550,7 +490,7 @@ pub const Live = struct {
         nanoui.App.after(150, l, struct {
             fn f(ctx: ?*anyopaque) callconv(.c) void {
                 const live: *Live = @ptrCast(@alignCast(ctx.?));
-                live.pasteLast();
+                out.pasteLast(live);
             }
         }.f);
     }
@@ -570,14 +510,14 @@ pub const Live = struct {
         w.redraw();
     }
 
-    fn hideHud(l: *Live) void {
+    pub fn hideHud(l: *Live) void {
         l.hud_ticket +%= 1;
         l.hud.show = .hidden;
         if (l.hud_window) |w| w.hide();
     }
 
     /// A word on the indicator, gone again after a moment.
-    fn note(l: *Live, words: []const u8, bad: bool) void {
+    pub fn note(l: *Live, words: []const u8, bad: bool) void {
         l.hud.note = words;
         l.hud.bad = bad;
         if (bad) l.sound("Basso");

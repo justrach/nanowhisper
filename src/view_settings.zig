@@ -11,6 +11,7 @@ const settings_mod = @import("settings.zig");
 const shortcut = @import("shortcut.zig");
 const Slot = @import("hotkey_mac.zig").Slot;
 const Mode = @import("dictation.zig").Mode;
+const models = @import("models.zig");
 
 pub fn draw(s: *State, c: *ui.Context) void {
     const body = view.page(c, "Settings", "");
@@ -67,6 +68,17 @@ pub fn draw(s: *State, c: *ui.Context) void {
         const box = view.card(c);
         defer box.end();
         if (flag(c, "Join dictations", "One right after another, with nothing typed in between, reads on from it: a space, and a capital only after a full stop.", st.join)) |on| st.setFlag("join", on);
+        ui.divider(c);
+        if (s.library.installed(models.catalog[models.cleanup].id)) {
+            if (flag(c, "Tidy what I say", "A small language model on this Mac takes out the ums and false starts and fixes the punctuation before the words are pasted. It adds a fraction of a second; if it is slow, or changes more than that, the words go out as heard.", st.cleanup)) |on| {
+                st.setFlag("cleanup", on);
+                s.host.do(.settings_changed);
+            }
+        } else {
+            const line = view.row(c, "Tidy what I say", "A small language model on this Mac takes out the ums and false starts and fixes the punctuation. It needs its model first (0.95 GB, on the Models page).");
+            defer line.end();
+            if (kit.button(c, "Models", .{ .size = .sm, .variant = .ghost }).clicked) s.page = .models;
+        }
         ui.divider(c);
         if (flag(c, "No final period", "Leaves off the last full stop; ? and ! stay.", st.no_final_period)) |on| st.setFlag("no_final_period", on);
         ui.divider(c);

@@ -1,22 +1,32 @@
-//! The speech models on offer and where they live: Parakeet checkpoints
-//! (a folder each: config.json and model.safetensors) in the app's data
-//! folder. One is fetched once, as the file NVIDIA's model is published in
+//! The models on offer and where they live: checkpoints (a folder each:
+//! config.json and model.safetensors) in the app's data folder. The
+//! speech model is fetched once, as the file NVIDIA's model is published in
 //! for transcribe.cpp, checked against its known SHA-256, and re-containered
-//! by nanoattention's converter into the form its kernels map. Or any such
-//! folder the user points at. After the download nothing leaves this Mac.
+//! by nanoattention's converter into the form its kernels map; or it is any
+//! such folder the user points at. The clean-up model's files are fetched
+//! as they are published, each checked the same way. After the downloads
+//! nothing leaves this Mac.
 const std = @import("std");
 const asr = @import("parakeet");
 
+pub const Kind = enum { speech, cleanup };
+
+/// One of a model's published files, and its SHA-256.
+pub const File = struct { name: []const u8, sha256: []const u8 };
+
 pub const Model = struct {
+    kind: Kind = .speech,
     /// The checkpoint folder's name.
     id: []const u8,
     title: []const u8,
     about: []const u8,
     /// The download's size in megabytes, about.
     mb: u32,
-    /// The published GGUF, pinned to a revision, and its SHA-256.
+    /// The published GGUF, pinned to a revision, and its SHA-256; or, with
+    /// `files`, the folder they are published in (ending in a slash).
     url: []const u8,
-    sha256: []const u8,
+    sha256: []const u8 = "",
+    files: []const File = &.{},
 };
 
 pub const catalog = [_]Model{
@@ -28,9 +38,24 @@ pub const catalog = [_]Model{
         .url = "https://huggingface.co/handy-computer/parakeet-unified-en-0.6b-gguf/resolve/7e948f21b7bdbac698d3318db9d350f1096f3b6c/parakeet-unified-en-0.6b-Q8_0.gguf",
         .sha256 = "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
     },
+    .{
+        .kind = .cleanup,
+        .id = "lfm3-1.7b-mlx-4bit",
+        .title = "LFM3 1.7B",
+        .about = "Liquid AI's small language model, to tidy what you dictated: fillers out, punctuation right. Free to use, except commercially by organisations with $10M or more in yearly revenue (LFM Open License).",
+        .mb = 945,
+        .url = "https://huggingface.co/LiquidAI/LFM3-1.7B-MLX-4bit/resolve/91f34088d6946482cbcae11b85d4657093618c34/",
+        .files = &.{
+            .{ .name = "config.json", .sha256 = "7df2ea819f9a31b770192a0a9dc1b7953a7dd8c41b816cc3905bbec99ef332bd" },
+            .{ .name = "tokenizer.json", .sha256 = "41927bd314d17d7d7fadb44e10cd0919f7b71528d7741596d8cbd15c6945ec44" },
+            .{ .name = "model.safetensors", .sha256 = "1be5bf672013cd91aa62148f77c5eea8d2784a95845d5fe826e08c7b84823815" },
+        },
+    },
 };
 
+/// The speech model offered first, and the clean-up model.
 pub const recommended = 0;
+pub const cleanup = 1;
 
 pub fn find(id: []const u8) ?usize {
     for (catalog, 0..) |m, i| if (std.mem.eql(u8, m.id, id)) return i;
@@ -121,11 +146,21 @@ pub const Library = struct {
     /// How much of the download is here, 0 to 1 (by the catalog's size,
     /// so about).
     pub fn progress(l: *const Library) f32 {
+        const m = catalog[l.downloading];
         var buf: [std.fs.max_path_bytes]u8 = undefined;
-        const part = std.fmt.bufPrint(&buf, "{s}/{s}.gguf.part", .{ l.dir, catalog[l.downloading].id }) catch return 0;
-        const st = std.Io.Dir.cwd().statFile(l.io, part, .{}) catch return 0;
-        const want = @as(f32, @floatFromInt(catalog[l.downloading].mb)) * 1024 * 1024;
-        return @min(0.99, @as(f32, @floatFromInt(st.size)) / want);
+        var have: u64 = 0;
+        if (m.files.len == 0) {
+            const part = std.fmt.bufPrint(&buf, "{s}/{s}.gguf.part", .{ l.dir, m.id }) catch return 0;
+            have = (std.Io.Dir.cwd().statFile(l.io, part, .{}) catch return 0).size;
+        } else for (m.files) |f| {
+            // Whole, or still arriving.
+            for ([_][]const u8{ "", ".part" }) |suffix| {
+                const file = std.fmt.bufPrint(&buf, "{s}/{s}.new/{s}{s}", .{ l.dir, m.id, f.name, suffix }) catch continue;
+                if (std.Io.Dir.cwd().statFile(l.io, file, .{})) |st| have += st.size else |_| {}
+            }
+        }
+        const want = @as(f32, @floatFromInt(m.mb)) * 1024 * 1024;
+        return @min(0.99, @as(f32, @floatFromInt(have)) / want);
     }
 
     fn fetch(l: *Library) void {
@@ -136,17 +171,10 @@ pub const Library = struct {
         if (l.notify) |n| n.func(n.ctx);
     }
 
-    /// Fetch, check, convert: the checkpoint folder appears only whole.
-    fn fetchModel(l: *Library) !bool {
-        const m = catalog[l.downloading];
-        const final = try l.path(l.gpa, m.id);
-        defer l.gpa.free(final);
-        const part = try std.fmt.allocPrint(l.gpa, "{s}.gguf.part", .{final});
-        defer l.gpa.free(part);
-        defer std.Io.Dir.deleteFileAbsolute(l.io, part) catch {};
-
+    /// Fetches `url` to `dest` and checks it; false when it did not arrive whole.
+    fn fetchFile(l: *Library, url: []const u8, dest: []const u8, sha256: []const u8) !bool {
         var child = try std.process.spawn(l.io, .{
-            .argv = &.{ "/usr/bin/curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "20", "-o", part, m.url },
+            .argv = &.{ "/usr/bin/curl", "-fsSL", "--proto", "=https", "--tlsv1.2", "--connect-timeout", "20", "-o", dest, url },
             .stdin = .ignore,
             .stdout = .ignore,
             .stderr = .ignore,
@@ -157,14 +185,42 @@ pub const Library = struct {
         const term = try child.wait(l.io);
         if (term != .exited or term.exited != 0) return false;
         if (l.phase.load(.acquire) != .running) return false;
-        if (!try sameHash(l.io, part, m.sha256)) return false;
+        return sameHash(l.io, dest, sha256);
+    }
 
-        // Converted beside its place, then moved there.
+    /// Fetch, check, convert: the checkpoint folder appears only whole.
+    fn fetchModel(l: *Library) !bool {
+        const m = catalog[l.downloading];
+        const final = try l.path(l.gpa, m.id);
+        defer l.gpa.free(final);
+        // Made beside its place, then moved there.
         const staging = try std.fmt.allocPrint(l.gpa, "{s}.new", .{final});
         defer l.gpa.free(staging);
         std.Io.Dir.cwd().deleteTree(l.io, staging) catch {};
         errdefer std.Io.Dir.cwd().deleteTree(l.io, staging) catch {};
-        try asr.convert(l.gpa, l.io, part, staging);
+
+        if (m.files.len == 0) {
+            const part = try std.fmt.allocPrint(l.gpa, "{s}.gguf.part", .{final});
+            defer l.gpa.free(part);
+            defer std.Io.Dir.deleteFileAbsolute(l.io, part) catch {};
+            if (!try l.fetchFile(m.url, part, m.sha256)) return false;
+            try asr.convert(l.gpa, l.io, part, staging);
+        } else {
+            try std.Io.Dir.cwd().createDirPath(l.io, staging);
+            for (m.files) |f| {
+                const url = try std.fmt.allocPrint(l.gpa, "{s}{s}", .{ m.url, f.name });
+                defer l.gpa.free(url);
+                const part = try std.fmt.allocPrint(l.gpa, "{s}/{s}.part", .{ staging, f.name });
+                defer l.gpa.free(part);
+                const whole = try std.fmt.allocPrint(l.gpa, "{s}/{s}", .{ staging, f.name });
+                defer l.gpa.free(whole);
+                if (!try l.fetchFile(url, part, f.sha256)) {
+                    std.Io.Dir.cwd().deleteTree(l.io, staging) catch {};
+                    return false;
+                }
+                try std.Io.Dir.renameAbsolute(part, whole, l.io);
+            }
+        }
         std.Io.Dir.cwd().deleteTree(l.io, final) catch {};
         try std.Io.Dir.renameAbsolute(staging, final, l.io);
         return true;

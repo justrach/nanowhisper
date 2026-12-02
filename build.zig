@@ -23,14 +23,16 @@ pub fn build(b: *std.Build) void {
 
     // Always optimized: the engine's host code (features, decoding) is many
     // times slower in a debug build, and a debug app should still dictate fast.
-    const parakeet = b.dependency("nanoattention", .{ .target = target, .optimize = .ReleaseFast }).module("parakeet");
+    const engines = b.dependency("nanoattention", .{ .target = target, .optimize = .ReleaseFast });
+    const parakeet = engines.module("parakeet");
+    const nano = engines.module("nano");
 
     const exe = b.addExecutable(.{ .name = "nanowhisper", .root_module = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
         .optimize = optimize,
         .link_libc = true,
-        .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet } },
+        .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet }, .{ .name = "nano", .module = nano } },
     }) });
     exe.root_module.addOptions("build_options", opts);
     // The Dock's icon for a run from this folder; the bundle has its own.
@@ -46,7 +48,14 @@ pub fn build(b: *std.Build) void {
     // zig-out/Nanowhisper.app: the program with the Info.plist that lets
     // macOS ask for the microphone in its name.
     const app = b.addInstallDirectory(.{ .source_dir = bundle(b, exe, version), .install_dir = .prefix, .install_subdir = "Nanowhisper.app" });
-    b.step("app", "Build zig-out/Nanowhisper.app").dependOn(&app.step);
+    // Signed where it is installed: with a Developer ID when this Mac has one
+    // (or -Dsign=IDENTITY), so its permissions outlast a rebuild; else ad hoc.
+    const sign = b.addSystemCommand(&.{"sh"});
+    sign.addFileArg(b.path("tools/sign.sh"));
+    sign.addDirectoryArg(.{ .relative = .{ .base = .install_prefix, .sub_path = "Nanowhisper.app" } });
+    if (b.option([]const u8, "sign", "The signing identity for `zig build app` (default: this Mac's Developer ID, else ad hoc)")) |identity| sign.addArg(identity);
+    sign.step.dependOn(&app.step);
+    b.step("app", "Build zig-out/Nanowhisper.app").dependOn(&sign.step);
 
     // Tests render the views offscreen with ui.Tester: no window opens.
     const tests = b.addTest(.{
@@ -55,7 +64,7 @@ pub fn build(b: *std.Build) void {
             .target = target,
             .optimize = optimize,
             .link_libc = true,
-            .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet } },
+            .imports = &.{ .{ .name = "nanoui", .module = nanoui }, .{ .name = "parakeet", .module = parakeet }, .{ .name = "nano", .module = nano } },
         }),
         .filters = filters,
     });

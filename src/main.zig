@@ -35,6 +35,10 @@ pub fn main(init: std.process.Init) !void {
             for (args[2..]) |arg| try rest.append(a, arg);
             std.process.exit(cli.history(init.gpa, init.io, rest.items, history_path));
         }
+        if (std.mem.eql(u8, args[1], "meetings") and args.len == 5 and std.mem.eql(u8, args[2], "probe"))
+            std.process.exit(@import("meeting_probe.zig").run(init.gpa, init.io, std.fmt.parseInt(u32, args[3], 10) catch 8, args[4]));
+        if (std.mem.eql(u8, args[1], "meetings") and args.len == 5 and std.mem.eql(u8, args[2], "replay"))
+            std.process.exit(@import("meeting_probe.zig").replay(init.gpa, init.io, args[3], args[4], defaultModel(init) orelse ""));
         if (std.mem.eql(u8, args[1], "meetings")) std.process.exit(cli.meetings(init.gpa, init.io, args[2..], data));
         var lazy: cli.LazyModel = .{ .gpa = init.gpa, .io = init.io, .checkpoint = defaultModel(init) };
         defer lazy.deinit();
@@ -106,8 +110,17 @@ pub fn main(init: std.process.Init) !void {
         live.goLive();
         nanoui.App.after(2500, &live, Live.smokeStep);
         nanoui.App.after(5500, &live, Live.smokeStep);
+        if (init.environ_map.get("NANOWHISPER_SMOKE_SAY")) |words| {
+            const out = @import("app_deliver.zig");
+            out.smoke_say = words;
+            live.settings.cleanup = true;
+            // A smoke run keeps to a folder of its own: the clean-up model is named.
+            if (init.environ_map.get("NANOWHISPER_SMOKE_CLEANUP")) |folder| live.cleaner.load(folder);
+            nanoui.App.after(7000, &live, out.smokeSayC);
+        }
         std.debug.print("smoke: live; running\n", .{});
         try app.run();
+        if (live.history.last()) |e| std.debug.print("smoke: last dictation kept: \"{s}\" (heard as \"{s}\")\n", .{ e.text, e.raw });
         std.debug.print("smoke: run loop ended; microphone {s}, accessibility {}, tap {}, mic open {}, model {s}, shortcut {f}, mode {s}\n", .{
             @tagName(live.state.microphone), live.state.accessibility,   live.tap.running(),
             live.mic.queue != null,          @tagName(live.state.model), live.settings.shortcut,

@@ -9,7 +9,11 @@
 //! one go. A shorter piece ends at a pause of a second and a half, so a
 //! short answer is written when it is given, and silence is never sent to
 //! the model at all. `Session` owns one meeting: what the streams are fed,
-//! which pieces the engine has, and the turns that came back.
+//! which pieces the engine has, and the turns that came back. Your side is
+//! kept apart from theirs coming out of the speakers (meeting_echo.zig): a
+//! piece of the microphone that is all them is never transcribed, and your
+//! words wait for theirs, so that a sentence of theirs the microphone heard
+//! too can be taken out of yours.
 const std = @import("std");
 const engine_mod = @import("engine.zig");
 const text = @import("text.zig");
@@ -20,148 +24,17 @@ pub const Turn = store_mod.Turn;
 pub const Store = store_mod.Store;
 pub const Manifest = store_mod.Manifest;
 
-pub const sample_rate = 16000;
-/// Sound is judged 20 ms at a time.
-const frame = sample_rate / 50;
+const cut_mod = @import("meeting_cut.zig");
+const echo = @import("meeting_echo.zig");
+const words_mod = @import("meeting_words.zig");
 
-pub const Limits = struct {
-    /// Once a piece is this long, a pause of `soft_pause_ms` ends it.
-    soft_ms: u32 = 10_000,
-    soft_pause_ms: u32 = 400,
-    /// And once it is this long, a shorter one does.
-    firm_ms: u32 = 18_000,
-    firm_pause_ms: u32 = 300,
-    /// The longest piece: the model's limit, less a margin.
-    max_ms: u32 = 120_000,
-    /// A pause this long ends a piece of any length: the turn is over.
-    turn_pause_ms: u32 = 1500,
-    /// Silence kept before a piece's first sound.
-    lead_ms: u32 = 200,
-    /// Less sound than this in a piece is a click, not a word.
-    min_voiced_ms: u32 = 120,
-    /// The quietest a frame can be and count as sound: -50 dBFS.
-    floor: f32 = 0.00316,
-};
-
-/// A stretch of one stream to transcribe. `samples` is the taker's.
-pub const Piece = struct {
-    /// When its first and its last sound were, from the stream's start.
-    start_ms: u64,
-    end_ms: u64,
-    samples: []f32,
-};
-
-pub const Segmenter = struct {
-    limits: Limits = .{},
-    /// The piece being heard: silence kept as its lead, then its sound.
-    buf: std.ArrayList(f32) = .empty,
-    /// Where `buf[0]` is in the stream, in samples.
-    origin: u64 = 0,
-    /// How much of `buf` has been judged: whole frames.
-    scanned: usize = 0,
-    /// Samples of sound in the piece, and where in `buf` its first frame
-    /// of sound begins and its last one ends.
-    voiced: usize = 0,
-    first: usize = 0,
-    last: usize = 0,
-    /// Silent samples since the last sound.
-    quiet: usize = 0,
-    /// The room's own noise, as mean square: the quietest frame lately.
-    noise: f32 = std.math.inf(f32),
-
-    pub fn deinit(s: *Segmenter, gpa: std.mem.Allocator) void {
-        s.buf.deinit(gpa);
-    }
-
-    /// Samples taken so far, the skipped ones counted.
-    pub fn position(s: *const Segmenter) u64 {
-        return s.origin + s.buf.items.len;
-    }
-
-    /// Takes the stream's next samples; pieces that close go on `out`.
-    pub fn feed(s: *Segmenter, gpa: std.mem.Allocator, samples: []const f32, out: *std.ArrayList(Piece)) !void {
-        try s.buf.appendSlice(gpa, samples);
-        const l = s.limits;
-        while (s.scanned + frame <= s.buf.items.len) {
-            if (s.sound(s.buf.items[s.scanned..][0..frame])) {
-                if (s.voiced == 0) s.first = s.scanned;
-                s.voiced += frame;
-                s.last = s.scanned + frame;
-                s.quiet = 0;
-            } else s.quiet += frame;
-            s.scanned += frame;
-
-            if (s.voiced == 0) {
-                // Nothing said yet: only the lead is kept.
-                const lead = samplesIn(l.lead_ms);
-                if (s.scanned > lead) s.drop(s.scanned - lead);
-                continue;
-            }
-            const pause = samplesIn(if (s.scanned >= samplesIn(l.firm_ms)) l.firm_pause_ms else if (s.scanned >= samplesIn(l.soft_ms)) l.soft_pause_ms else l.turn_pause_ms);
-            if (s.quiet >= pause) {
-                // In the middle of the pause: each side keeps some silence.
-                try s.cut(gpa, s.scanned - s.quiet / 2, out);
-            } else if (s.scanned >= samplesIn(l.max_ms)) {
-                try s.cut(gpa, s.scanned, out);
-            }
-        }
-    }
-
-    /// The stream stopped for `n` samples (the Mac's sound arrives only
-    /// while something plays): what was being heard ends, and time moves on.
-    pub fn gap(s: *Segmenter, gpa: std.mem.Allocator, n: u64, out: *std.ArrayList(Piece)) !void {
-        try s.flush(gpa, out);
-        s.origin += n;
-    }
-
-    /// The stream is over: the piece being heard, if it has sound, closes.
-    pub fn flush(s: *Segmenter, gpa: std.mem.Allocator, out: *std.ArrayList(Piece)) !void {
-        const tail = samplesIn(s.limits.firm_pause_ms);
-        if (s.voiced > 0) try s.cut(gpa, @min(s.buf.items.len, s.last + tail), out);
-        s.drop(s.buf.items.len);
-    }
-
-    /// Whether a frame holds sound: above the floor, and well above the
-    /// room's noise, which is followed down at once and up slowly.
-    fn sound(s: *Segmenter, samples: []const f32) bool {
-        var sum: f32 = 0;
-        for (samples) |x| sum += x * x;
-        const e = sum / frame;
-        const floor = s.limits.floor * s.limits.floor;
-        const is = e >= floor and e >= s.noise * 6.25;
-        // The noise doubles in seven seconds of nothing quieter; four times
-        // as slowly while there is sound, more likely a voice than a louder room.
-        const rise: f32 = if (is) 1.0005 else 1.002;
-        s.noise = if (e < s.noise) e else @min(e, @max(s.noise * rise, floor / 100));
-        return is;
-    }
-
-    /// Closes the piece at `at` in `buf`; what follows starts the next.
-    fn cut(s: *Segmenter, gpa: std.mem.Allocator, at: usize, out: *std.ArrayList(Piece)) !void {
-        if (s.voiced >= samplesIn(s.limits.min_voiced_ms)) {
-            const samples = try gpa.dupe(f32, s.buf.items[0..at]);
-            errdefer gpa.free(samples);
-            try out.append(gpa, .{
-                .start_ms = (s.origin + s.first) * 1000 / sample_rate,
-                .end_ms = (s.origin + @min(s.last, at)) * 1000 / sample_rate,
-                .samples = samples,
-            });
-        }
-        s.drop(at);
-        s.voiced = 0;
-        s.quiet = 0;
-    }
-
-    fn drop(s: *Segmenter, n: usize) void {
-        s.buf.replaceRangeAssumeCapacity(0, n, &.{});
-        s.origin += n;
-        s.scanned -|= n;
-    }
-};
-
-fn samplesIn(ms: u32) usize {
-    return @as(usize, ms) * sample_rate / 1000;
-}
+pub const sample_rate = cut_mod.sample_rate;
+/// `meetings replay` sets this: what each piece of yours was judged to be, on stderr.
+pub var trace = false;
+pub const Limits = cut_mod.Limits;
+pub const Piece = cut_mod.Piece;
+pub const Segmenter = cut_mod.Segmenter;
+const samplesIn = cut_mod.samplesIn;
 
 /// One meeting being recorded. Everything here runs on the main thread;
 /// the engine's thread only does the transcribing. `gpa` must be the
@@ -184,6 +57,16 @@ pub const Session = struct {
     /// The streams are over; what the engine still has is all there is.
     ended: bool = false,
     closed: std.ArrayList(Piece) = .empty,
+    /// How loud each stream has been, to tell your voice from theirs in the room.
+    heard: echo.Envelope = .{},
+    /// Your pieces, waiting for the other side's sound around them to be in.
+    held: std.ArrayList(Piece) = .empty,
+    /// Your words, waiting for the other side's words around them.
+    said: std.ArrayList(Said) = .empty,
+    /// What the other side said, for comparing yours with. Texts owned.
+    theirs: std.ArrayList(Said) = .empty,
+    /// Pieces of the microphone that were the other side and nothing else.
+    echoes: u32 = 0,
 
     /// Set on the number of every piece queued, so the app can tell a
     /// meeting's answers from a dictation's.
@@ -193,7 +76,17 @@ pub const Session = struct {
     /// counted as time in which it did not run.
     const slack_ms = 500;
 
-    const Waiting = struct { id: u64, speaker: Speaker, start_ms: u64, end_ms: u64 };
+    /// The other side's sound must be in this far past a piece of yours
+    /// before it is judged, and their words this far around yours before
+    /// yours are written; a stream this far behind the other is not running.
+    const hold_ms = 700;
+    const near_ms = 1500;
+    const stalled_ms = 5000;
+    /// As many words in a row, the same as theirs, are theirs.
+    const echo_run = 4;
+
+    const Waiting = struct { id: u64, speaker: Speaker, start_ms: u64, end_ms: u64, remote: bool = false, undecided: bool = false };
+    const Said = struct { start_ms: u64, end_ms: u64, text: []u8, undecided: bool = false };
 
     /// Begins a meeting at `now`: its folder and its manifest.
     pub fn begin(gpa: std.mem.Allocator, store: *Store, engine: *engine_mod.Engine, now: i64, title: []const u8) !Session {
@@ -210,6 +103,13 @@ pub const Session = struct {
         for (&s.streams) |*seg| seg.deinit(s.gpa);
         for (s.closed.items) |p| s.gpa.free(p.samples);
         s.closed.deinit(s.gpa);
+        for (s.held.items) |p| s.gpa.free(p.samples);
+        s.held.deinit(s.gpa);
+        for (s.said.items) |x| s.gpa.free(x.text);
+        s.said.deinit(s.gpa);
+        for (s.theirs.items) |x| s.gpa.free(x.text);
+        s.theirs.deinit(s.gpa);
+        s.heard.deinit(s.gpa);
         s.waiting.deinit(s.gpa);
         s.gpa.free(s.manifest.id);
         s.gpa.free(s.manifest.title);
@@ -226,8 +126,10 @@ pub const Session = struct {
         const slack = slack_ms * sample_rate / 1000;
         // Between pieces at once; in the middle of one only when far behind.
         if (at + slack < began and (seg.voiced == 0 or at + 10 * slack < began)) seg.gap(s.gpa, began - at, &s.closed) catch {};
+        (if (speaker == .you) &s.heard.mic else &s.heard.sys).feed(s.gpa, seg.position(), samples) catch {};
         seg.feed(s.gpa, samples, &s.closed) catch {};
         s.queue(speaker);
+        s.settle();
     }
 
     /// The recording stopped `elapsed_ms` in: what each stream was in the
@@ -240,6 +142,7 @@ pub const Session = struct {
             s.queue(@fromBackingInt(@intCast(i)));
         }
         s.ended = true;
+        s.settle();
         s.manifest.ended = now;
         s.manifest.duration_ms = elapsed_ms;
         s.manifest.state = .finishing;
@@ -252,23 +155,37 @@ pub const Session = struct {
         const w = for (s.waiting.items, 0..) |x, i| {
             if (x.id == r.id) break s.waiting.orderedRemove(i);
         } else return false;
+        defer s.settle();
         if (r.failed) return true;
         const tidy = text.tidy(s.gpa, r.text) catch return true;
         defer s.gpa.free(tidy);
         const list = text.parseReplacements(s.gpa, s.replacements) catch &.{};
         defer s.gpa.free(list);
         const words = text.replace(s.gpa, tidy, list) catch return true;
-        defer s.gpa.free(words);
-        if (words.len == 0) return true;
-        s.store.append(s.manifest.id, .{ .start_ms = w.start_ms, .end_ms = w.end_ms, .speaker = w.speaker, .text = words }) catch return true;
-        s.turns += 1;
+        if (words.len == 0) {
+            s.gpa.free(words);
+            return true;
+        }
+        const it: Said = .{ .start_ms = w.start_ms, .end_ms = w.end_ms, .text = words, .undecided = w.undecided };
+        if (w.speaker == .you and w.remote) {
+            // The other side was speaking meanwhile: your words wait for theirs.
+            s.said.append(s.gpa, it) catch s.gpa.free(words);
+            return true;
+        }
+        s.write(w.speaker, it);
+        if (w.speaker == .them) s.theirs.append(s.gpa, it) catch s.gpa.free(words) else s.gpa.free(words);
         return true;
+    }
+
+    fn write(s: *Session, speaker: Speaker, it: Said) void {
+        s.store.append(s.manifest.id, .{ .start_ms = it.start_ms, .end_ms = it.end_ms, .speaker = speaker, .text = it.text }) catch return;
+        s.turns += 1;
     }
 
     /// Whether the meeting is over and every piece has been answered. The
     /// first time it is, the manifest is written as done.
     pub fn finished(s: *Session) bool {
-        if (!s.ended or s.waiting.items.len > 0) return false;
+        if (!s.ended or s.waiting.items.len > 0 or s.held.items.len > 0 or s.said.items.len > 0) return false;
         if (s.manifest.state != .done) {
             s.manifest.state = .done;
             s.store.save(s.manifest) catch {};
@@ -276,152 +193,143 @@ pub const Session = struct {
         return true;
     }
 
-    /// Hands the pieces that closed to the engine, which owns their samples.
+    /// The pieces that closed: theirs go to the engine, which owns their
+    /// samples; yours wait to be judged (`settle`).
     fn queue(s: *Session, speaker: Speaker) void {
         for (s.closed.items) |p| {
-            const id = id_bit | s.next;
-            s.waiting.append(s.gpa, .{ .id = id, .speaker = speaker, .start_ms = p.start_ms, .end_ms = p.end_ms }) catch {
-                s.gpa.free(p.samples);
-                continue;
-            };
-            s.next += 1;
-            s.engine.transcribe(id, p.samples);
+            if (speaker == .you) s.held.append(s.gpa, p) catch s.gpa.free(p.samples) else s.send(.{ .id = 0, .speaker = .them, .start_ms = p.start_ms, .end_ms = p.end_ms }, p.samples);
         }
         s.closed.clearRetainingCapacity();
+    }
+
+    fn send(s: *Session, waiting: Waiting, samples: []f32) void {
+        var w = waiting;
+        w.id = id_bit | s.next;
+        s.waiting.append(s.gpa, w) catch return s.gpa.free(samples);
+        s.next += 1;
+        s.engine.transcribe(w.id, samples);
+    }
+
+    fn ms(samples: u64) u64 {
+        return samples * 1000 / sample_rate;
+    }
+
+    /// Whether the other side's stream has got `past_ms` (or the meeting is
+    /// over, or that stream is not running at all).
+    fn theyReached(s: *const Session, past_ms: u64) bool {
+        const mine = ms(s.streams[0].position());
+        const their = ms(s.streams[1].position());
+        return s.ended or their >= past_ms or (mine >= past_ms and their + stalled_ms < mine);
+    }
+
+    /// What can now be decided. Your pieces whose surroundings the other
+    /// side's sound has reached are judged (`consider`). Your
+    /// words the other side's words have caught up with are written, less
+    /// any sentence of theirs among them.
+    fn settle(s: *Session) void {
+        var i: usize = 0;
+        while (i < s.held.items.len) {
+            const p = s.held.items[i];
+            if (!(ms(s.streams[0].position()) >= p.end_ms + hold_ms or s.ended) or !s.theyReached(p.end_ms + hold_ms)) {
+                i += 1;
+                continue;
+            }
+            _ = s.held.orderedRemove(i);
+            s.consider(p);
+        }
+
+        i = 0;
+        while (i < s.said.items.len) {
+            const mine = s.said.items[i];
+            if (!s.theirsWritten(mine.end_ms + near_ms)) {
+                i += 1;
+                continue;
+            }
+            _ = s.said.orderedRemove(i);
+            defer s.gpa.free(mine.text);
+            var around: std.ArrayList(u8) = .empty;
+            defer around.deinit(s.gpa);
+            for (s.theirs.items) |t| {
+                if (t.end_ms + near_ms < mine.start_ms or t.start_ms > mine.end_ms + near_ms) continue;
+                around.print(s.gpa, "{s} ", .{t.text}) catch {};
+            }
+            if (around.items.len == 0) {
+                s.write(.you, mine);
+                continue;
+            }
+            // Their sentences among your words go; what is left is yours if it is
+            // more than a word or two, and not mostly their words still.
+            const left = words_mod.withoutTheirs(s.gpa, mine.text, around.items, echo_run) catch continue;
+            defer s.gpa.free(left);
+            const tidy = text.tidy(s.gpa, left) catch continue;
+            defer s.gpa.free(tidy);
+            const before = words_mod.count(s.gpa, mine.text) catch 0;
+            const after = words_mod.count(s.gpa, tidy) catch 0;
+            const share = words_mod.overlap(s.gpa, tidy, around.items) catch 0;
+            if (trace) std.debug.print("  yours {d}-{d} ms heard as \"{s}\": {d} of {d} words left, {d:.2} of them theirs too, undecided {}\n", .{ mine.start_ms, mine.end_ms, mine.text, after, before, share, mine.undecided });
+            if (after == 0 or (after < before and after < 3) or (mine.undecided and share >= 0.6)) {
+                s.echoes += 1;
+                continue;
+            }
+            s.write(.you, .{ .start_ms = mine.start_ms, .end_ms = mine.end_ms, .text = tidy });
+        }
+    }
+
+    /// One piece of yours: cut where the other side starts or stops
+    /// speaking, and each part judged. A part that is all theirs is dropped;
+    /// the others go to the engine.
+    fn consider(s: *Session, p: Piece) void {
+        defer s.gpa.free(p.samples);
+        // Frames are counted from the stream's start, the piece's samples from its own.
+        const skip: usize = @intCast((echo.frame - p.at % echo.frame) % echo.frame);
+        const first: usize = @intCast((p.at + skip) / echo.frame);
+        const frames = (p.samples.len -| skip) / echo.frame;
+        var cuts: std.ArrayList(usize) = .empty;
+        defer cuts.deinit(s.gpa);
+        s.heard.turns(s.gpa, first, first + frames, &cuts) catch {};
+        cuts.append(s.gpa, first + frames) catch return;
+        var from = first;
+        var done: usize = 0;
+        for (cuts.items, 0..) |to, n| {
+            defer from = to;
+            const stop = if (n + 1 == cuts.items.len) p.samples.len else skip + (to - first) * echo.frame;
+            defer done = stop;
+            const j = s.heard.judge(s.gpa, from, to) catch echo.Judged{ .verdict = .local };
+            const start_ms = @max(p.start_ms, ms(p.at + done));
+            const end_ms = @min(p.end_ms, ms(p.at + stop));
+            if (trace) std.debug.print("  yours {d}-{d} ms: {s} (sound in {d} frames, yours {d}, most in a second {d}, theirs playing in {d})\n", .{ start_ms, end_ms, @tagName(j.verdict), j.active, j.local, j.burst, j.remote });
+            if (j.verdict == .bleed or end_ms <= start_ms or j.active == 0) {
+                if (j.verdict == .bleed) s.echoes += 1;
+                continue;
+            }
+            const part = s.gpa.dupe(f32, p.samples[done..stop]) catch continue;
+            s.send(.{ .id = 0, .speaker = .you, .start_ms = start_ms, .end_ms = end_ms, .remote = j.remote > 0, .undecided = j.verdict == .undecided }, part);
+        }
+    }
+
+    /// Whether everything the other side said before `upto_ms` is written:
+    /// none of it is still with the engine, or still being said.
+    fn theirsWritten(s: *const Session, upto_ms: u64) bool {
+        for (s.waiting.items) |w| if (w.speaker == .them and w.start_ms < upto_ms) return false;
+        if (s.ended) return true;
+        if (!s.theyReached(upto_ms)) return false;
+        const seg = &s.streams[1];
+        return seg.voiced == 0 or ms(seg.origin + seg.first) >= upto_ms;
     }
 };
 
 const testing = std.testing;
-
-/// Appends `ms` of a voice (a steady tone) or of quiet (`level` 0, or a hum).
-fn say(list: *std.ArrayList(f32), ms: u32, level: f32) !void {
-    const start = list.items.len;
-    try list.appendNTimes(testing.allocator, 0, samplesIn(ms));
-    for (list.items[start..], start..) |*x, i| x.* = if (i % 2 == 0) level else -level;
-}
-
-fn free(pieces: *std.ArrayList(Piece)) void {
-    for (pieces.items) |p| testing.allocator.free(p.samples);
-    pieces.deinit(testing.allocator);
-}
-
-test "a short answer is a piece of its own once a long pause follows it" {
-    const gpa = testing.allocator;
-    var heard: std.ArrayList(f32) = .empty;
-    defer heard.deinit(gpa);
-    try say(&heard, 300, 0);
-    try say(&heard, 1000, 0.1);
-    try say(&heard, 1400, 0);
-    var s: Segmenter = .{};
-    defer s.deinit(gpa);
-    var out: std.ArrayList(Piece) = .empty;
-    defer free(&out);
-    try s.feed(gpa, heard.items, &out);
-    // Not yet: the pause could still be a breath.
-    try testing.expectEqual(@as(usize, 0), out.items.len);
-    heard.clearRetainingCapacity();
-    try say(&heard, 600, 0);
-    try s.feed(gpa, heard.items, &out);
-    try testing.expectEqual(@as(usize, 1), out.items.len);
-    try testing.expectEqual(@as(u64, 300), out.items[0].start_ms);
-    try testing.expectEqual(@as(u64, 1300), out.items[0].end_ms);
-    // 200 ms of lead, the second of sound, and half the pause.
-    try testing.expectEqual(samplesIn(200 + 1000 + 750), out.items[0].samples.len);
-    try testing.expectEqual(@as(u64, samplesIn(3300)), s.position());
-}
-
-test "after 10 s a 400 ms pause cuts, in its middle; after 18 s a 300 ms one does" {
-    const gpa = testing.allocator;
-    var heard: std.ArrayList(f32) = .empty;
-    defer heard.deinit(gpa);
-    try say(&heard, 200, 0);
-    try say(&heard, 6000, 0.1);
-    try say(&heard, 400, 0); // too early to cut at
-    try say(&heard, 5000, 0.1);
-    try say(&heard, 400, 0); // here
-    try say(&heard, 12_000, 0.1);
-    try say(&heard, 300, 0); // 12.2 s into the piece: 300 ms is not enough yet
-    try say(&heard, 7000, 0.1);
-    try say(&heard, 300, 0); // 19.5 s into it: now it is
-    try say(&heard, 500, 0.1);
-    var s: Segmenter = .{};
-    defer s.deinit(gpa);
-    var out: std.ArrayList(Piece) = .empty;
-    defer free(&out);
-    // In buffers the size the microphone's are.
-    var at: usize = 0;
-    while (at < heard.items.len) : (at += 1024) try s.feed(gpa, heard.items[at..@min(at + 1024, heard.items.len)], &out);
-    try testing.expectEqual(@as(usize, 2), out.items.len);
-    try testing.expectEqual(@as(u64, 200), out.items[0].start_ms);
-    try testing.expectEqual(@as(u64, 11_600), out.items[0].end_ms);
-    try testing.expectEqual(samplesIn(11_800), out.items[0].samples.len);
-    // The next begins with the pause's other half.
-    try testing.expectEqual(@as(u64, 12_000), out.items[1].start_ms);
-    try testing.expectEqual(@as(u64, 31_300), out.items[1].end_ms);
-    try testing.expectEqual(samplesIn(200 + 12_000 + 300 + 7000 + 150), out.items[1].samples.len);
-    try s.flush(gpa, &out);
-    try testing.expectEqual(@as(usize, 3), out.items.len);
-    try testing.expectEqual(@as(u64, 31_600), out.items[2].start_ms);
-    try testing.expectEqual(@as(u64, 32_100), out.items[2].end_ms);
-}
-
-test "no piece is longer than the model takes, and silence is never one" {
-    const gpa = testing.allocator;
-    var heard: std.ArrayList(f32) = .empty;
-    defer heard.deinit(gpa);
-    try say(&heard, 100, 0);
-    try say(&heard, 125_000, 0.1);
-    var s: Segmenter = .{};
-    defer s.deinit(gpa);
-    var out: std.ArrayList(Piece) = .empty;
-    defer free(&out);
-    try s.feed(gpa, heard.items, &out);
-    try testing.expectEqual(@as(usize, 1), out.items.len);
-    try testing.expectEqual(samplesIn(120_000), out.items[0].samples.len);
-    try s.flush(gpa, &out);
-    try testing.expectEqual(@as(usize, 2), out.items.len);
-    try testing.expectEqual(@as(u64, 120_000), out.items[1].start_ms);
-
-    // A minute of nothing, a click, and more nothing: no piece, no memory.
-    heard.clearRetainingCapacity();
-    try say(&heard, 60_000, 0);
-    try say(&heard, 40, 0.3);
-    try say(&heard, 5000, 0);
-    var quiet: Segmenter = .{};
-    defer quiet.deinit(gpa);
-    try quiet.feed(gpa, heard.items, &out);
-    try quiet.flush(gpa, &out);
-    try testing.expectEqual(@as(usize, 2), out.items.len);
-    try testing.expectEqual(@as(usize, 0), quiet.buf.items.len);
-    try testing.expectEqual(@as(u64, samplesIn(65_040)), quiet.position());
-}
-
-test "pauses are found under a room's hum" {
-    const gpa = testing.allocator;
-    var heard: std.ArrayList(f32) = .empty;
-    defer heard.deinit(gpa);
-    // -45 dBFS of hum throughout: above the floor, well under the voice.
-    try say(&heard, 1000, 0.0056);
-    try say(&heard, 2000, 0.1);
-    try say(&heard, 2000, 0.0056);
-    try say(&heard, 1000, 0.1);
-    try say(&heard, 2000, 0.0056);
-    var s: Segmenter = .{};
-    defer s.deinit(gpa);
-    var out: std.ArrayList(Piece) = .empty;
-    defer free(&out);
-    try s.feed(gpa, heard.items, &out);
-    try testing.expectEqual(@as(usize, 2), out.items.len);
-    try testing.expectEqual(@as(u64, 1000), out.items[0].start_ms);
-    try testing.expectEqual(@as(u64, 3000), out.items[0].end_ms);
-    try testing.expectEqual(@as(u64, 5000), out.items[1].start_ms);
-}
+const say = cut_mod.say;
+const free = cut_mod.free;
 
 /// A model that writes how long each piece was, or what a test tells it to.
 const Fake = struct {
     io: std.Io,
     woken: std.Io.Semaphore = .{ .permits = 0 },
     say: ?[]const u8 = null,
+    /// What to write for each piece in turn, when given.
+    lines: []const []const u8 = &.{},
+    line: std.atomic.Value(usize) = .init(0),
 
     fn backend(x: *Fake) engine_mod.Backend {
         return .{ .ctx = x, .load = load, .transcribe = transcribe, .unload = unload };
@@ -431,6 +339,7 @@ const Fake = struct {
     fn transcribe(ctx: *anyopaque, gpa: std.mem.Allocator, samples: []const f32) anyerror![]u8 {
         const x: *Fake = @ptrCast(@alignCast(ctx));
         if (x.say) |words| return gpa.dupe(u8, words);
+        if (x.lines.len > 0) return gpa.dupe(u8, x.lines[@min(x.lines.len - 1, x.line.fetchAdd(1, .monotonic))]);
         return std.fmt.allocPrint(gpa, " heard  {d} ms [BLANK_AUDIO]", .{samples.len * 1000 / sample_rate});
     }
     fn wake(ctx: *anyopaque) void {
@@ -510,7 +419,7 @@ test "a meeting: both streams cut, transcribed on the engine's thread, written a
     try testing.expectEqual(@as(u64, 500), turns[0].start_ms);
     try testing.expectEqual(@as(u64, 1500), turns[0].end_ms);
     // Tidied, and the user's replacements applied.
-    try testing.expectEqualStrings("caught 1950 ms", turns[0].text);
+    try testing.expectEqualStrings("caught 1960 ms", turns[0].text);
     try testing.expectEqual(Speaker.them, turns[1].speaker);
     try testing.expectEqual(@as(u64, 10_400), turns[1].start_ms);
     try testing.expectEqual(@as(u64, 12_400), turns[1].end_ms);
@@ -545,4 +454,69 @@ test "a piece the model has no words for, or fails on, leaves no turn" {
     defer arena.deinit();
     try testing.expectEqual(@as(usize, 0), (try store.turns(arena.allocator(), s.manifest.id)).len);
     try testing.expectEqual(@as(u32, 0), s.turns);
+}
+
+test "the other side out of the speakers is not written as you; what you say over them is" {
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(dir);
+    var store = try Store.init(gpa, testing.io, dir);
+    defer store.deinit();
+    var fake: Fake = .{ .io = testing.io, .lines = &.{ "Hello from the other side of the call.", "and I agree", "of course", "Let us start.", "Second thing." } };
+    var e: engine_mod.Engine = .{ .gpa = gpa, .io = testing.io, .backend = fake.backend(), .notify = .{ .ctx = &fake, .func = Fake.wake } };
+    try e.start();
+    defer e.stop();
+    var s = try Session.begin(gpa, &store, &e, 1_796_000_000, "Call");
+    defer s.deinit();
+
+    // They speak from 1 to 5 s and from 11 to 14 s, their voice wavering as a
+    // voice does; you speak from 4 to 5.5 s (over them) and from 8 to 9.5 s.
+    // The microphone hears you, a faint room, and them a tenth of a second
+    // later at a third of their loudness.
+    const n = samplesIn(16_500);
+    const sys = try gpa.alloc(f32, n);
+    defer gpa.free(sys);
+    const mic = try gpa.alloc(f32, n);
+    defer gpa.free(mic);
+    for (sys, mic, 0..) |*y, *x, i| {
+        const t = i * 1000 / sample_rate;
+        const sign: f32 = if (i % 2 == 0) 1 else -1;
+        const they = (t >= 1000 and t < 5000) or (t >= 11_000 and t < 14_000);
+        const you = (t >= 4000 and t < 5500) or (t >= 8000 and t < 9500);
+        y.* = if (they) sign * 0.1 * (0.5 + 0.125 * @as(f32, @floatFromInt(t / 100 * 7 % 5))) else 0;
+        x.* = sign * 0.0005 + if (you) sign * 0.2 else 0;
+    }
+    for (samplesIn(100)..n) |i| mic[i] += sys[i - samplesIn(100)] / 3;
+
+    // As the app feeds them: a quarter of a second at a time, the engine answering as it goes.
+    var at: usize = 0;
+    var answered: usize = 0;
+    while (at < n) {
+        const step = @min(samplesIn(250), n - at);
+        s.feed(.you, mic[at..][0..step], (at + step) * 1000 / sample_rate);
+        s.feed(.them, sys[at..][0..step], (at + step) * 1000 / sample_rate);
+        at += step;
+        while (answered < s.next - 1) : (answered += 1) try fake.answers(&e, &s, 1);
+    }
+    s.end(1_796_000_017, 16_500);
+    while (answered < s.next - 1) : (answered += 1) try fake.answers(&e, &s, 1);
+    try testing.expect(s.finished());
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const turns = try store.turns(arena.allocator(), s.manifest.id);
+    // Their second stretch reached the microphone alone: never transcribed.
+    // Your piece that began under their first was cut where they stopped.
+    try testing.expectEqual(@as(u32, 1), s.echoes);
+    try testing.expectEqual(@as(usize, 5), turns.len);
+    var yours: usize = 0;
+    for (turns) |t| {
+        if (t.speaker != .you) continue;
+        yours += 1;
+        try testing.expect(std.mem.indexOf(u8, t.text, "agree") != null or std.mem.indexOf(u8, t.text, "course") != null or std.mem.indexOf(u8, t.text, "start") != null);
+        try testing.expect(std.mem.indexOf(u8, t.text, "other side") == null);
+    }
+    try testing.expectEqual(@as(usize, 3), yours);
 }
