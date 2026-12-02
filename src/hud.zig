@@ -6,7 +6,8 @@
 //! travels along them. Each bar eases to where it is going, so one state
 //! flows into the next. A word or two says what went wrong. A take held
 //! a long while is offered hands-free (Shift, with the key still down), and
-//! a hands-free one says how it ends.
+//! a hands-free one says how it ends. Under the pill, the words as far as
+//! they have been heard, when the app is transcribing as it goes.
 //! It never takes the keys or a click: the app dictated into keeps both.
 const std = @import("std");
 const nanoui = @import("nanoui");
@@ -14,8 +15,13 @@ const ui = nanoui.ui;
 const audio = @import("audio_mac.zig");
 const dictation = @import("dictation.zig");
 
-pub const width = 400;
-pub const height = 64;
+pub const width = 520;
+pub const height = 96;
+/// The pill sits this far below the window's top, where it was when the
+/// window was only as tall as the pill needed.
+const pill_top = 15;
+/// As many of the last characters heard as fit under the pill.
+const live_chars = 64;
 
 pub const Show = enum { hidden, listening, writing, note };
 
@@ -43,6 +49,8 @@ pub const Hud = struct {
     machine: ?*const dictation.Machine = null,
     /// Shift can lock a held take (the key is a modifier watched alone).
     gesture: bool = false,
+    /// The words of the take so far, to show under the pill. Not owned.
+    live: []const u8 = "",
 
     // What is drawn, eased toward what is wanted, frame by frame.
     /// The voice's loudness, 0 to 1.
@@ -60,7 +68,7 @@ pub const Hud = struct {
     hint_words: []const u8 = "",
 
     pub fn view(h: *Hud, c: *ui.Context) void {
-        const root = ui.div(c).column().sizeFull().center();
+        const root = ui.div(c).column().sizeFull().itemsCenter().pt(pill_top).gap(6);
         defer root.end();
         if (h.show == .hidden) {
             // Gone at once: the window is ordered out with it.
@@ -80,10 +88,23 @@ pub const Hud = struct {
         h.appear = ease(h.appear, 1, 14, dt);
         h.cool = ease(h.cool, if (h.show == .writing) 1 else 0, 9, dt);
 
-        const pill = ui.div(c).row().h(34).px(16).gap(10).itemsCenter().roundedFull().bg(plate).border(rim)
+        const moving = h.pill(c, dt);
+        // The words so far: the last of them, while the take is heard and written.
+        if (h.live.len > 0 and (h.show == .listening or h.show == .writing)) {
+            const said = ui.div(c).row().h(24).px(12).itemsCenter().roundedFull().bg(plate).border(rim).opacity(h.appear * 0.96);
+            defer said.end();
+            ui.text(c, c.print("{s}{s}", .{ if (h.live.len > live_chars) "\u{2026}" else "", tail(h.live, live_chars) }), .{ .size = 12, .color = pearl.alpha(if (h.show == .writing) 0.6 else 0.92) });
+        }
+        // A take is on: the wave runs by itself. A note only eases in.
+        if (moving or h.appear < 0.995) c.animationFrame();
+    }
+
+    /// The pill itself; true while something in it moves by itself.
+    fn pill(h: *Hud, c: *ui.Context, dt: f32) bool {
+        const box = ui.div(c).row().h(34).px(16).gap(10).itemsCenter().roundedFull().bg(plate).border(rim)
             .opacity(h.appear).scale(0.92 + 0.08 * h.appear);
-        defer pill.end();
-        const moving = switch (h.show) {
+        defer box.end();
+        return switch (h.show) {
             .hidden => false,
             .listening => blk: {
                 dot(c, coral, 0.55 + 0.45 * @sin(@as(f32, @floatCast(c.time)) * 4.2));
@@ -101,8 +122,6 @@ pub const Hud = struct {
                 break :blk false;
             },
         };
-        // A take is on: the wave runs by itself. A note only eases in.
-        if (moving or h.appear < 0.995) c.animationFrame();
     }
 
     /// Beside the wave while listening: the offer to go hands-free once a take
@@ -155,6 +174,18 @@ pub const Hud = struct {
     }
 };
 
+/// The last `most` bytes of `words`, from the start of a word and of a character.
+fn tail(words: []const u8, most: usize) []const u8 {
+    if (words.len <= most) return words;
+    var at = words.len - most;
+    // Not inside a UTF-8 character, and on to the next word if one starts soon.
+    while (at < words.len and words[at] & 0xC0 == 0x80) at += 1;
+    if (std.mem.indexOfScalarPos(u8, words, at, ' ')) |space| {
+        if (space - at < 16 and space + 1 < words.len) at = space + 1;
+    }
+    return words[at..];
+}
+
 /// `from` moved toward `to` at `rate` per second, however long the frame.
 pub fn ease(from: f32, to: f32, rate: f32, dt: f32) f32 {
     return from + (to - from) * (1 - @exp(-rate * dt));
@@ -163,6 +194,13 @@ pub fn ease(from: f32, to: f32, rate: f32, dt: f32) f32 {
 fn dot(c: *ui.Context, color: ui.Color, glow: f32) void {
     const d = ui.div(c).size(7, 7).roundedFull().bg(color.alpha(glow));
     d.end();
+}
+
+test "the last words heard, from the start of a word" {
+    try std.testing.expectEqualStrings("short", tail("short", 64));
+    try std.testing.expectEqualStrings("jumps over the lazy dog", tail("the quick brown fox jumps over the lazy dog", 25));
+    // No space near: cut where it is, but never inside a character.
+    try std.testing.expectEqualStrings("\u{00e9}\u{00e9}", tail("\u{00e9}\u{00e9}\u{00e9}", 5));
 }
 
 test "easing arrives, and a longer frame goes further" {

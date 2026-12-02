@@ -148,6 +148,15 @@ pub const Recorder = struct {
         return r.taking.load(.acquire);
     }
 
+    /// A copy of the last `most` samples of the take so far, the caller's
+    /// (allocated with `gpa`): for words shown while they are spoken.
+    pub fn snapshot(r: *Recorder, most: usize) ![]f32 {
+        os_unfair_lock_lock(&r.lock);
+        defer os_unfair_lock_unlock(&r.lock);
+        const all = r.samples.items;
+        return r.gpa.dupe(f32, all[all.len -| most..]);
+    }
+
     /// Seconds heard so far in this take.
     pub fn seconds(r: *Recorder) f32 {
         os_unfair_lock_lock(&r.lock);

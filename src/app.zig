@@ -28,6 +28,7 @@ const model_side = @import("app_model.zig");
 const meeting_side = @import("app_meeting.zig");
 const log = @import("log.zig");
 const out = @import("app_deliver.zig");
+const live_side = @import("app_live.zig");
 const cleanup = @import("cleanup.zig");
 const Choice = @import("shortcut.zig").Choice;
 
@@ -81,6 +82,9 @@ pub const Live = struct {
     /// The clean-up model, and the words it is being asked about.
     cleaner: cleanup.Cleaner = undefined,
     waiting: ?out.Waiting = null,
+    /// The words of the take being spoken, as far as they have been heard (app_live.zig).
+    live_text: []u8 = &.{},
+    live_running: bool = false,
     clipboard_count: isize = 0,
     /// Each change of the indicator takes a number: a timer set to hide
     /// an earlier one finds a later one showing and leaves it.
@@ -154,6 +158,7 @@ pub const Live = struct {
         l.history.deinit();
         l.settings.deinit();
         l.gpa.free(l.last_text);
+        l.gpa.free(l.live_text);
         if (l.held_clipboard) |c| l.gpa.free(c);
     }
 
@@ -311,6 +316,7 @@ pub const Live = struct {
         hotkey.register(.cancel, 53, 0) catch {};
         l.sound("Tink");
         if (l.settings.while_dictating == .mute) l.mute.begin();
+        live_side.begin(l);
         l.showHud(.listening);
         if (l.tray) |t| t.setSymbol("waveform.circle.fill");
     }
@@ -365,7 +371,7 @@ pub const Live = struct {
         const l: *Live = @ptrCast(@alignCast(ctx.?));
         while (l.engine.take()) |r| {
             defer l.gpa.free(r.text);
-            if (meeting_side.wrote(l, r)) continue;
+            if (live_side.wrote(l, r.id, r.text, r.failed) or meeting_side.wrote(l, r)) continue;
             l.machine.done();
             log.line("take {d} written: {d} characters, failed {}", .{ r.id, r.text.len, r.failed });
             if (r.failed) l.note("Couldn't write that", true) else out.deliver(l, r.text);
@@ -513,6 +519,7 @@ pub const Live = struct {
     pub fn hideHud(l: *Live) void {
         l.hud_ticket +%= 1;
         l.hud.show = .hidden;
+        live_side.clear(l);
         if (l.hud_window) |w| w.hide();
     }
 

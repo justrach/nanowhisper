@@ -477,6 +477,13 @@ test "the indicator: a wave while a take is on, still once it only says somethin
     try testing.expect(m.lock());
     t.advance(0.5);
     try testing.expect(t.hasText("Hands-free \u{00B7} press again to finish"));
+    // The words so far show under the pill: the last of them.
+    h.live = "the first words of a long thought that goes on and on until it no longer fits under the pill at all";
+    t.frame();
+    try testing.expect(t.hasText("\u{2026}goes on and on until it no longer fits under the pill at all"));
+    h.live = "";
+    t.frame();
+    try testing.expect(!t.hasText("\u{2026}goes on and on until it no longer fits under the pill at all"));
     // A key that is not a modifier alone has no Shift to tap: no offer.
     m = .{};
     _ = m.key(true, 0);

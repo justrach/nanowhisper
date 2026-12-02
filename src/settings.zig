@@ -77,6 +77,8 @@ pub const Settings = struct {
     no_final_period: bool = false,
     /// The clean-up model tidies each dictation before it is pasted.
     cleanup: bool = false,
+    /// The words are shown under the indicator while they are spoken.
+    live: bool = true,
     /// A dictation right after another reads on from it.
     join: bool = true,
     dock_icon: bool = true,
@@ -107,6 +109,7 @@ pub const Settings = struct {
         s.lowercase = s.flag("lowercase") orelse false;
         s.no_final_period = s.flag("no_final_period") orelse false;
         s.cleanup = s.flag("cleanup") orelse false;
+        s.live = s.flag("live") orelse true;
         s.join = s.flag("join") orelse true;
         s.dock_icon = s.flag("dock_icon") orelse true;
         s.meetings = s.flag("meetings") orelse false;

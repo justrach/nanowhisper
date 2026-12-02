@@ -61,6 +61,8 @@ pub fn draw(s: *State, c: *ui.Context) void {
             if (ui.segmented(c, &settings_mod.Hud.labels, &i)) st.setHud(@fromBackingInt(@intCast(i)));
         }
         ui.divider(c);
+        if (flag(c, "Show words as I speak", "Under the indicator, as far as they have been heard. What is pasted is still the whole take, written once you let go.", st.live)) |on| st.setFlag("live", on);
+        ui.divider(c);
         if (flag(c, "Sounds", "A tick as it starts listening, another as it stops.", st.sounds)) |on| st.setSounds(on);
     }
 
