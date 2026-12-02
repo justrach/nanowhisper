@@ -65,21 +65,56 @@ pub fn lay(gpa: std.mem.Allocator, script: []const Line, spoken: []const []const
     return t;
 }
 
-/// Speaks every line with the Mac's voices, through files in `dir`. It
-/// takes a second or two: for a thread of its own.
+/// The call's tracks: as they were kept at `cache` when it has been spoken
+/// before, else spoken now (through files in `dir`) and kept for next time.
+pub fn tracks(gpa: std.mem.Allocator, io: std.Io, dir: []const u8, cache: []const u8) !Tracks {
+    if (load(gpa, io, cache)) |t| return t else |_| {}
+    const t = try speak(gpa, io, dir);
+    keep(io, cache, &t) catch {};
+    return t;
+}
+
+/// The voice a side speaks in, where the Mac has it.
+fn voice(who: Speaker) []const u8 {
+    return if (who == .you) "Samantha" else "Daniel";
+}
+
+/// Speaks every line with the Mac's voices, through files in `dir`: all at
+/// once, as each voice takes most of a second to begin. Still a second or
+/// so: for a thread of its own.
 pub fn speak(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Tracks {
+    var paths: [lines.len][]u8 = undefined;
+    var named: usize = 0;
+    defer for (paths[0..named]) |p| {
+        std.Io.Dir.deleteFileAbsolute(io, p) catch {};
+        gpa.free(p);
+    };
+    for (&paths, 0..) |*p, i| {
+        p.* = try std.fmt.allocPrint(gpa, "{s}/nanowhisper-sample-{d}.wav", .{ dir, i });
+        named += 1;
+    }
+    var children: [lines.len]?std.process.Child = @splat(null);
+    // Whatever goes wrong, none is left running unwaited.
+    defer for (&children) |*child| if (child.*) |*c| {
+        _ = c.wait(io) catch {};
+    };
+    for (lines, paths, &children) |line, p, *child| child.* = say(io, voice(line.who), p, line.text) catch null;
+
     var spoken: [lines.len][]f32 = undefined;
     var made: usize = 0;
     defer for (spoken[0..made]) |s| gpa.free(s);
-    const path = try std.fs.path.join(gpa, &.{ dir, "nanowhisper-sample.wav" });
-    defer gpa.free(path);
-    defer std.Io.Dir.deleteFileAbsolute(io, path) catch {};
-    for (lines) |line| {
-        // Two voices where the Mac has them; its own where it does not.
-        const voice: []const u8 = if (line.who == .you) "Samantha" else "Daniel";
-        if (!try say(io, &.{ "/usr/bin/say", "-v", voice, "-o", path, "--file-format=WAVE", "--data-format=LEI16@16000", line.text }))
-            if (!try say(io, &.{ "/usr/bin/say", "-o", path, "--file-format=WAVE", "--data-format=LEI16@16000", line.text })) return error.NoVoice;
-        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(16 << 20));
+    for (lines, paths, &children) |line, p, *child| {
+        var ok = false;
+        if (child.*) |*c| {
+            ok = ended(io, c);
+            child.* = null;
+        }
+        // A voice this Mac lacks: its own, then.
+        if (!ok) {
+            var again = try say(io, null, p, line.text);
+            if (!ended(io, &again)) return error.NoVoice;
+        }
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io, p, gpa, .limited(16 << 20));
         defer gpa.free(bytes);
         spoken[made] = try asr.wav.decode(gpa, bytes);
         made += 1;
@@ -89,11 +124,68 @@ pub fn speak(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) !Tracks {
     return lay(gpa, &lines, &views);
 }
 
-/// Runs `say`; whether it ended well.
-fn say(io: std.Io, argv: []const []const u8) !bool {
-    var child = try std.process.spawn(io, .{ .argv = argv, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
-    const term = try child.wait(io);
+/// Starts `say` writing `text` to `path`, in `named` or the Mac's own voice.
+fn say(io: std.Io, named: ?[]const u8, path: []const u8, text: []const u8) !std.process.Child {
+    const with = [_][]const u8{ "/usr/bin/say", "-v", named orelse "", "-o", path, "--file-format=WAVE", "--data-format=LEI16@16000", text };
+    const without = [_][]const u8{ "/usr/bin/say", "-o", path, "--file-format=WAVE", "--data-format=LEI16@16000", text };
+    return std.process.spawn(io, .{ .argv = if (named != null) &with else &without, .stdin = .ignore, .stdout = .ignore, .stderr = .ignore });
+}
+
+/// Waits for it; whether it ended well.
+fn ended(io: std.Io, child: *std.process.Child) bool {
+    const term = child.wait(io) catch return false;
     return term == .exited and term.exited == 0;
+}
+
+/// What a kept call begins with: a mark, then what it was spoken from (so
+/// other lines or voices are spoken afresh), then each track's length.
+const mark = "NWSCALL1";
+const head = mark.len + 8 + 8;
+
+fn spokenFrom() u64 {
+    var h = std.hash.Wyhash.init(sample_rate);
+    for (lines) |line| {
+        h.update(voice(line.who));
+        h.update(line.text);
+    }
+    return h.final();
+}
+
+/// Keeps the tracks at `path`.
+pub fn keep(io: std.Io, path: []const u8, t: *const Tracks) !void {
+    const bytes = try t.gpa.alloc(u8, head + 2 * t.len() * @sizeOf(f32));
+    defer t.gpa.free(bytes);
+    @memcpy(bytes[0..mark.len], mark);
+    std.mem.writeInt(u64, bytes[mark.len..][0..8], spokenFrom(), .little);
+    std.mem.writeInt(u64, bytes[mark.len + 8 ..][0..8], t.len(), .little);
+    var at: usize = head;
+    for (t.sides) |side| {
+        const raw = std.mem.sliceAsBytes(side);
+        @memcpy(bytes[at..][0..raw.len], raw);
+        at += raw.len;
+    }
+    try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = path, .data = bytes });
+}
+
+/// The tracks kept at `path`, if they are these lines in these voices.
+pub fn load(gpa: std.mem.Allocator, io: std.Io, path: []const u8) !Tracks {
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(io, path, gpa, .limited(64 << 20));
+    defer gpa.free(bytes);
+    if (bytes.len < head or !std.mem.eql(u8, bytes[0..mark.len], mark)) return error.Stale;
+    if (std.mem.readInt(u64, bytes[mark.len..][0..8], .little) != spokenFrom()) return error.Stale;
+    const n = std.math.cast(usize, std.mem.readInt(u64, bytes[mark.len + 8 ..][0..8], .little)) orelse return error.Stale;
+    if (n == 0 or (bytes.len - head) / (2 * @sizeOf(f32)) != n or (bytes.len - head) % (2 * @sizeOf(f32)) != 0) return error.Stale;
+    var t: Tracks = .{ .gpa = gpa, .sides = undefined };
+    t.sides[0] = try gpa.alloc(f32, n);
+    errdefer gpa.free(t.sides[0]);
+    t.sides[1] = try gpa.alloc(f32, n);
+    var at: usize = head;
+    for (t.sides) |side| {
+        const raw = std.mem.sliceAsBytes(side);
+        @memcpy(raw, bytes[at..][0..raw.len]);
+        at += raw.len;
+    }
+    return t;
 }
 
 const testing = std.testing;
@@ -121,4 +213,33 @@ test "lines are laid one after another, each on its own side" {
     try testing.expectEqual(@as(f32, 0.75), t.sides[1][third + 199]);
     try testing.expectEqual(@as(f32, 0), t.sides[1][third + 200]);
     try testing.expectEqual(@as(u64, t.len() * 1000 / sample_rate), t.lengthMs());
+}
+
+test "a spoken call is kept, read back the same, and not mistaken for another" {
+    const script = [_]Line{ .{ .who = .them, .text = "a" }, .{ .who = .you, .text = "b" } };
+    const a: [300]f32 = @splat(0.5);
+    const b: [200]f32 = @splat(-0.25);
+    var t = try lay(testing.allocator, &script, &.{ &a, &b });
+    defer t.deinit();
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", testing.allocator);
+    defer testing.allocator.free(dir);
+    const path = try std.fs.path.join(testing.allocator, &.{ dir, "call" });
+    defer testing.allocator.free(path);
+    // Nothing kept yet.
+    try testing.expectError(error.FileNotFound, load(testing.allocator, testing.io, path));
+    try keep(testing.io, path, &t);
+    var back = try load(testing.allocator, testing.io, path);
+    defer back.deinit();
+    try testing.expectEqualSlices(f32, t.sides[0], back.sides[0]);
+    try testing.expectEqualSlices(f32, t.sides[1], back.sides[1]);
+    // Cut short, or spoken from other lines: not this call.
+    const bytes = try std.Io.Dir.cwd().readFileAlloc(testing.io, path, testing.allocator, .limited(1 << 20));
+    defer testing.allocator.free(bytes);
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = bytes[0 .. bytes.len - 4] });
+    try testing.expectError(error.Stale, load(testing.allocator, testing.io, path));
+    bytes[mark.len] ^= 1;
+    try std.Io.Dir.cwd().writeFile(testing.io, .{ .sub_path = path, .data = bytes });
+    try testing.expectError(error.Stale, load(testing.allocator, testing.io, path));
 }

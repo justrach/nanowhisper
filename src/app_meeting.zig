@@ -42,12 +42,15 @@ pub const Meetings = struct {
     spoken: ?sample_call.Tracks = null,
     sample: ?sample_call.Tracks = null,
     sample_at: usize = 0,
+    /// Where the spoken call is kept, so it is spoken once.
+    sample_kept: []const u8 = "",
 };
 
 /// At launch: where meetings are kept, and any the last run was ended in.
 pub fn init(l: *Live, data_dir: []const u8) !void {
     const m = &l.meetings;
     m.store = try meeting.Store.init(l.gpa, l.io, data_dir);
+    m.sample_kept = try std.fs.path.join(l.gpa, &.{ data_dir, "sample-call.pcm" });
     m.mic.gpa = l.gpa;
     m.system.gpa = l.gpa;
     m.store.recover();
@@ -71,6 +74,7 @@ pub fn deinit(l: *Live) void {
     }
     m.session = null;
     m.heard.deinit(l.gpa);
+    l.gpa.free(m.sample_kept);
     m.store.deinit();
 }
 
@@ -125,7 +129,7 @@ fn speakT(l: *Live) void {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var fixed: std.heap.FixedBufferAllocator = .init(&buf);
     l.meetings.spoken = if (nanoui.path(fixed.allocator(), .temp, "nanowhisper")) |dir|
-        sample_call.speak(l.gpa, l.io, dir) catch null
+        sample_call.tracks(l.gpa, l.io, dir, l.meetings.sample_kept) catch null
     else |_|
         null;
     _ = nanoui.App.onMain(l, spokenC);
