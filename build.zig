@@ -12,7 +12,7 @@ const std = @import("std");
 pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
-    const version = b.option([]const u8, "version", "nanowhisper's version, as the app shows it") orelse "0.1.0";
+    const version = b.option([]const u8, "version", "nanowhisper's version, as the app shows it") orelse "0.2.0";
     const filters = b.option([]const []const u8, "test-filter", "Run only the tests whose names contain this") orelse &.{};
 
     const nanoui_dep = b.dependency("nanoui", .{ .target = target, .optimize = optimize });
