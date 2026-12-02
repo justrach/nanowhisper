@@ -125,3 +125,60 @@ test "a recording fed as both sides of a meeting is cut at its pauses and writte
     // NANOWHISPER_TEST_TURNS: the turns expected, as "[start-end] words" in tenths of a second.
     if (std.c.getenv("NANOWHISPER_TEST_TURNS")) |want| try testing.expectEqualStrings(std.mem.span(want), sides[0].items);
 }
+
+test "the sample call is spoken, played into a meeting, and written as its six lines" {
+    const model = std.c.getenv("NANOWHISPER_TEST_MODEL") orelse return error.SkipZigTest;
+    const meeting = @import("meeting.zig");
+    const sample = @import("meeting_sample.zig");
+    const gpa = testing.allocator;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try tmp.dir.realPathFileAlloc(testing.io, ".", gpa);
+    defer gpa.free(dir);
+    var tracks = try sample.speak(gpa, testing.io, dir);
+    defer tracks.deinit();
+    // Some seconds of talk, and nothing of the file it was spoken through.
+    try testing.expect(tracks.lengthMs() > 10_000 and tracks.lengthMs() < 60_000);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(testing.io, "nanowhisper-sample.wav", .{}));
+
+    var store = try meeting.Store.init(gpa, testing.io, dir);
+    defer store.deinit();
+    var parakeet: Parakeet = .{ .gpa = gpa, .io = testing.io };
+    var woken: Woken = .{};
+    var e: engine_mod.Engine = .{ .gpa = gpa, .io = testing.io, .backend = parakeet.backend(), .notify = .{ .ctx = &woken, .func = Woken.wake } };
+    try e.start();
+    defer e.stop();
+    e.load(std.mem.span(model));
+    woken.sem.waitUncancelable(testing.io);
+    try testing.expectEqual(engine_mod.Status.ready, e.status.load(.acquire));
+
+    // As the app plays it: 80 ms at a time, both sides.
+    var s = try meeting.Session.begin(gpa, &store, &e, 1_796_000_000, "Sample meeting");
+    defer s.deinit();
+    const step = sample.sample_rate * 80 / 1000;
+    var at: usize = 0;
+    while (at < tracks.len()) {
+        const n = @min(step, tracks.len() - at);
+        at += n;
+        s.feed(.you, tracks.sides[0][at - n ..][0..n], at * 1000 / sample.sample_rate);
+        s.feed(.them, tracks.sides[1][at - n ..][0..n], at * 1000 / sample.sample_rate);
+    }
+    s.end(1_796_000_000, tracks.lengthMs());
+    while (!s.finished()) {
+        woken.sem.waitUncancelable(testing.io);
+        const r = e.take().?;
+        defer gpa.free(r.text);
+        try testing.expect(!r.failed and s.wrote(r));
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(gpa);
+    defer arena.deinit();
+    const turns = try store.turns(arena.allocator(), s.manifest.id);
+    // A turn a line, in order, each from the side that spoke it.
+    try testing.expectEqual(sample.lines.len, turns.len);
+    for (turns, sample.lines) |t, line| {
+        try testing.expectEqual(line.who, t.speaker);
+        try testing.expect(t.text.len > 0);
+    }
+    if (std.c.getenv("NANOWHISPER_TEST_PRINT") != null) for (turns) |t| std.debug.print("[{d}] {s}: {s}\n", .{ t.start_ms, t.speaker.label(), t.text });
+}

@@ -6,16 +6,24 @@
 //! While a meeting is recorded, and only then, a timer drains both streams
 //! four times a second. The engine's answers come back through the same
 //! queue as dictation's and are told apart by their number (`wrote`).
+//!
+//! A sample meeting (meeting_sample.zig) is the same meeting with its two
+//! streams played from tracks the Mac's voices spoke, not heard: for
+//! seeing the page at work with no call to hand.
 const std = @import("std");
 const log = @import("log.zig");
 const nanoui = @import("nanoui");
 const capture = @import("meeting_audio_mac.zig");
+const audio = @import("audio_mac.zig");
+const sample_call = @import("meeting_sample.zig");
 const meeting = @import("meeting.zig");
 const engine_mod = @import("engine.zig");
 const mcp = @import("mcp.zig");
 const Live = @import("app.zig").Live;
 
 const tick_ms = 250;
+/// A sample is played in shorter steps, so its wave moves as a voice's does.
+const sample_tick_ms = 80;
 
 pub const Meetings = struct {
     store: meeting.Store = undefined,
@@ -28,6 +36,12 @@ pub const Meetings = struct {
     /// A timer is set to drain the streams again.
     ticking: bool = false,
     heard: std.ArrayList(f32) = .empty,
+    // A sample call: the thread speaking it, what that made (until the
+    // main thread takes it), and the tracks being played with how far.
+    speaking: ?std.Thread = null,
+    spoken: ?sample_call.Tracks = null,
+    sample: ?sample_call.Tracks = null,
+    sample_at: usize = 0,
 };
 
 /// At launch: where meetings are kept, and any the last run was ended in.
@@ -46,6 +60,9 @@ pub fn init(l: *Live, data_dir: []const u8) !void {
 /// the next launch marks it cut short.
 pub fn deinit(l: *Live) void {
     const m = &l.meetings;
+    if (m.speaking) |t| t.join();
+    if (m.spoken) |*t| t.deinit();
+    if (m.sample) |*t| t.deinit();
     m.mic.deinit();
     m.system.deinit();
     if (m.session) |*s| {
@@ -76,6 +93,89 @@ pub fn wrote(l: *Live, r: engine_mod.Result) bool {
         report(l, true);
     }
     return true;
+}
+
+/// The page's other button: a sample call, spoken by the Mac's voices and
+/// played into a meeting as if heard. Speaking it takes a moment, on a
+/// thread of its own; `spokenC` begins the meeting.
+pub fn playSample(l: *Live) void {
+    const m = &l.meetings;
+    if (l.app.flags.hidden or !l.settings.meetings) return;
+    if (m.session != null or m.speaking != null) return;
+    if (!l.state.hasModel()) {
+        l.state.page = .models;
+        return warn(l, "Choose a model first", "Meetings are written with the same model as dictation.");
+    }
+    m.speaking = std.Thread.spawn(.{}, speakT, .{l}) catch
+        return warn(l, "Couldn't make the sample call", "No thread could be started for it.");
+    l.state.meetings.preparing = true;
+    l.redraw();
+}
+
+/// `nanowhisper --sample-meeting`: the window opens on the Meetings page
+/// with the sample call playing. Meetings are on for this run only; what
+/// Settings remembers is not changed.
+pub fn demo(l: *Live) void {
+    l.settings.meetings = true;
+    l.state.page = .meetings;
+    playSample(l);
+}
+
+fn speakT(l: *Live) void {
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var fixed: std.heap.FixedBufferAllocator = .init(&buf);
+    l.meetings.spoken = if (nanoui.path(fixed.allocator(), .temp, "nanowhisper")) |dir|
+        sample_call.speak(l.gpa, l.io, dir) catch null
+    else |_|
+        null;
+    _ = nanoui.App.onMain(l, spokenC);
+}
+
+fn spokenC(ctx: ?*anyopaque) callconv(.c) void {
+    const l: *Live = @ptrCast(@alignCast(ctx.?));
+    const m = &l.meetings;
+    if (m.speaking) |t| t.join();
+    m.speaking = null;
+    l.state.meetings.preparing = false;
+    defer report(l, true);
+    var tracks = m.spoken orelse
+        return warn(l, "Couldn't make the sample call", "The Mac's voices (its say command) could not be used.");
+    m.spoken = null;
+    // A real meeting was started meanwhile: it has the page.
+    if (m.session != null) return tracks.deinit();
+    m.session = meeting.Session.begin(l.gpa, &m.store, &l.engine, seconds(l), "Sample meeting") catch {
+        tracks.deinit();
+        return warn(l, "Couldn't start the meeting", "Its folder could not be made.");
+    };
+    m.sample = tracks;
+    m.sample_at = 0;
+    m.mic.heard.store(false, .release);
+    m.system.heard.store(false, .release);
+    m.started_ms = std.Io.Clock.awake.now(l.io).toMilliseconds();
+    l.state.meetings.elapsed_ms = 0;
+    l.state.meetings.show(m.session.?.manifest.id);
+    if (!m.ticking) nanoui.App.after(sample_tick_ms, l, tickC);
+    m.ticking = true;
+}
+
+/// The sample's next stretch, up to `at`, to the session as both sides
+/// heard; false once it has all been played.
+fn play(l: *Live, at: u64) bool {
+    const m = &l.meetings;
+    const s = &(m.session orelse return false);
+    const t = &(m.sample orelse return false);
+    const upto = @min(t.len(), at * sample_call.sample_rate / 1000);
+    const you = t.sides[0][m.sample_at..upto];
+    const them = t.sides[1][m.sample_at..upto];
+    m.sample_at = upto;
+    inline for (.{ &m.mic, &m.system }, .{ you, them }) |stream, said| {
+        const loud = audio.loudness(said);
+        if (loud > 0) stream.heard.store(true, .release);
+        stream.level.store(loud, .release);
+    }
+    s.feed(.you, you, at);
+    s.feed(.them, them, at);
+    return upto < t.len();
 }
 
 fn start(l: *Live) void {
@@ -128,6 +228,8 @@ fn stop(l: *Live) void {
     m.system.stop();
     // What the streams still held, then what each was in the middle of.
     pump(l, at);
+    if (m.sample) |*t| t.deinit();
+    m.sample = null;
     s.end(seconds(l), at);
     settle(l);
 }
@@ -152,12 +254,19 @@ fn tickC(ctx: ?*anyopaque) callconv(.c) void {
     }
     const p = &l.state.meetings;
     const at = elapsed(l);
-    pump(l, at);
+    if (m.sample != null) {
+        // Played to its end, a sample stops itself.
+        if (!play(l, at)) {
+            m.ticking = false;
+            stop(l);
+            return report(l, true);
+        }
+    } else pump(l, at);
     // The page shows whole seconds, and whether each side has sounded yet.
     const moved = at / 1000 != p.elapsed_ms / 1000 or p.mic_heard != m.mic.heard.load(.acquire) or p.system_heard != m.system.heard.load(.acquire);
     p.elapsed_ms = at;
     if (moved) report(l, false);
-    nanoui.App.after(tick_ms, l, tickC);
+    nanoui.App.after(if (m.sample != null) sample_tick_ms else tick_ms, l, tickC);
 }
 
 /// What each stream heard since the last time, to the session.
@@ -186,9 +295,10 @@ fn report(l: *Live, changed: bool) void {
         p.finishing = s.ended;
         p.live = .of(s.manifest.id);
     }
-    p.mic_on = m.mic.isRunning();
+    p.sample = m.sample != null;
+    p.mic_on = p.sample or m.mic.isRunning();
     p.mic_heard = m.mic.heard.load(.acquire);
-    p.system_on = m.system.isRunning();
+    p.system_on = p.sample or m.system.isRunning();
     p.system_heard = m.system.heard.load(.acquire);
     if (changed) p.revision += 1;
     l.redraw();

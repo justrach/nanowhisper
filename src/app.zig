@@ -466,6 +466,7 @@ pub const Live = struct {
             .choose_model_file => nanoui.App.soon(l, model_side.chooseFileC),
             .copy => |words| nanoui.clipboard.writeText(words),
             .meeting => meeting_side.toggle(l),
+            .sample_meeting => meeting_side.playSample(l),
             .dictate => {
                 l.from_button = true;
                 // The button taps, whatever the key's mode.

@@ -251,6 +251,9 @@ test "meetings: off until switched on, then ready, with a button that asks the a
     try testing.expect(f.t.hasText("Microphone") and f.t.hasText("The Mac's sound"));
     try f.t.clickText("Start recording");
     try testing.expectEqual(@as(?std.meta.Tag(view.Action), .meeting), f.probe.last());
+    // With no call to hand, a sample one can be played.
+    try f.t.clickText("Play a sample meeting");
+    try testing.expectEqual(@as(?std.meta.Tag(view.Action), .sample_meeting), f.probe.last());
 
     // The same switch is in Settings, and turns it off again.
     try f.t.clickText("Settings");
@@ -396,6 +399,11 @@ test "meetings: one being recorded is a card with its time, a live mark, and its
     try testing.expect(f.t.hasText("4:04"));
     try testing.expect(f.t.hasText("Your microphone and the Mac's sound"));
     try testing.expectEqual(@as(usize, 4), p.words);
+    // A sample call says that it is one.
+    p.sample = true;
+    f.t.frame();
+    try testing.expect(f.t.hasText("A sample call in the Mac's voices: nothing is being recorded"));
+    p.sample = false;
     // The next, from the other side and earlier: it alone is new.
     try f.meetings.append(m.id, .{ .start_ms = 240_000, .end_ms = 243_000, .speaker = .you, .text = "Hello?" });
     p.revision += 1;

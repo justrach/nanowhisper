@@ -61,6 +61,8 @@ pub const Action = union(enum) {
     dictate,
     /// Start recording a meeting, or stop the one being recorded.
     meeting,
+    /// Play the sample call into a meeting, to see the page at work.
+    sample_meeting,
 };
 
 pub const Host = struct {

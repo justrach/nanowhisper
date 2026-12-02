@@ -3,6 +3,7 @@
 //! model runs on this Mac; after its download nothing leaves it.
 //!
 //!   nanowhisper                         the app: a window, a menu bar icon, the keys
+//!   nanowhisper --sample-meeting        the app, opening on a sample call being written
 //!   nanowhisper transcribe FILE.wav     a recording's words on stdout
 //!   nanowhisper history [--grep TEXT]   past dictations
 //!   nanowhisper meetings list|show ID   recorded meetings, and one's transcript
@@ -116,6 +117,7 @@ pub fn main(init: std.process.Init) !void {
     }
     windows.followDesktops(live.window.?);
     live.goLive();
+    for (args[1..]) |arg| if (std.mem.eql(u8, arg, "--sample-meeting")) @import("app_meeting.zig").demo(&live);
     live.showWindow();
     log.line("window shown; running", .{});
     try app.run();

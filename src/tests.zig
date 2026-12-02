@@ -20,6 +20,7 @@ test {
     _ = @import("meeting.zig");
     _ = @import("meeting_audio_mac.zig");
     _ = @import("view_meeting_card.zig");
+    _ = @import("meeting_sample.zig");
     _ = @import("tests_view.zig");
     _ = @import("tests_live.zig");
 }

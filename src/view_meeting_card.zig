@@ -232,6 +232,7 @@ pub fn draw(s: *State, c: *ui.Context, m: Manifest) void {
 
 /// Where the two sides are heard from, and whether both are.
 fn heardFrom(p: *const @import("view_meetings.zig").Pane) []const u8 {
+    if (p.sample) return "A sample call in the Mac's voices: nothing is being recorded";
     if (!p.system_on) return "Only your microphone: the Mac's sound is not recorded";
     if (!p.mic_on) return "Only the Mac's sound: no microphone";
     if (!p.system_heard) return "Your microphone and the Mac's sound (nothing played yet)";

@@ -60,6 +60,9 @@ pub const Pane = struct {
     recording: bool = false,
     /// Stopped, and its last pieces are still being written.
     finishing: bool = false,
+    /// The sample call: being spoken before it can be played, and playing.
+    preparing: bool = false,
+    sample: bool = false,
     live: Id = .{},
     elapsed_ms: u64 = 0,
     /// Each stream: whether it is open, and whether anything has sounded.
@@ -277,6 +280,9 @@ fn ready(s: *State, c: *ui.Context) void {
         if (s.hasModel()) {
             ui.text(c, "Your side is heard from the microphone, the other side", .{ .size = 13, .color = th.muted });
             ui.text(c, "from what the Mac plays. Both are written here, on this Mac.", .{ .size = 13, .color = th.muted });
+            air(c, 14);
+            // No call to hand: one spoken by the Mac's voices, written as a real one is.
+            if (kit.button(c, "Play a sample meeting", .{ .size = .sm, .pill = true, .icon = "play.fill", .loading = p.preparing, .disabled = p.finishing }).clicked) s.host.do(.sample_meeting);
         } else {
             ui.text(c, "Meetings are written with the same model as dictation.", .{ .size = 13, .color = th.muted });
             ui.text(c, "Download it on the Models page first.", .{ .size = 13, .color = th.muted });
